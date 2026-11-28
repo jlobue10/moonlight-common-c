@@ -463,33 +463,15 @@ static bool supportsIdrFrameRequest;
 
 #define CAPTURE_CLOCK_REQUEST 0x5510
 #define CAPTURE_CLOCK_REPLY 0x5511
-#define CAPTURE_CLOCK_PROBE_US 1000000
-#define CAPTURE_CLOCK_WINDOW_US 8000000
-#define CAPTURE_CLOCK_DRIFT_PPM 500
-
 static PLT_MUTEX captureClockMutex;
-static struct {
-    uint64_t clientReceivedUs;
-    uint64_t delayUs;
-    int64_t offsetUs;
-} captureClockSamples[8];
-static unsigned int captureClockNext;
-static uint64_t captureClockProbeUs;
-static bool captureClockProbePending;
-
-static void clearCaptureClock(void) {
-    memset(captureClockSamples, 0, sizeof(captureClockSamples));
-    captureClockNext = 0;
-    captureClockProbeUs = 0;
-    captureClockProbePending = false;
-}
+static CAPTURE_CLOCK_TRACKER captureClock;
 
 void LiResetCaptureClock(void) {
     if (!CaptureTimingEnabled) {
         return;
     }
     PltLockMutex(&captureClockMutex);
-    clearCaptureClock();
+    captureClockReset(&captureClock);
     PltUnlockMutex(&captureClockMutex);
 }
 
@@ -497,32 +479,24 @@ bool LiIsCaptureTimingEnabled(void) {
     return CaptureTimingEnabled;
 }
 
-bool LiGetCaptureClockOffset(int64_t* offsetUs, uint64_t* uncertaintyUs) {
+bool LiGetCaptureClockEstimate(uint64_t hostCaptureUs, LI_CAPTURE_CLOCK_ESTIMATE* estimate) {
     if (!CaptureTimingEnabled) {
         return false;
     }
-
     PltLockMutex(&captureClockMutex);
-    const uint64_t now = LiGetMicroseconds();
-    uint64_t bestDelay = UINT64_MAX, bestAge = 0;
-    for (unsigned int i = 0; i < sizeof(captureClockSamples) / sizeof(captureClockSamples[0]); ++i) {
-        const uint64_t received = captureClockSamples[i].clientReceivedUs;
-        if (!received || now < received || now - received >= CAPTURE_CLOCK_WINDOW_US) {
-            continue;
-        }
-        const uint64_t delay = captureClockSamples[i].delayUs;
-        const uint64_t age = now - received;
-        if (delay < bestDelay || (delay == bestDelay && age < bestAge)) {
-            *offsetUs = captureClockSamples[i].offsetUs;
-            bestDelay = delay;
-            bestAge = age;
-        }
-    }
-    if (bestDelay != UINT64_MAX) {
-        *uncertaintyUs = (bestDelay + 1) / 2 + (bestAge * CAPTURE_CLOCK_DRIFT_PPM + 999999) / 1000000;
-    }
+    const bool valid = captureClockSelect(&captureClock, LiGetMicroseconds(), hostCaptureUs, estimate);
     PltUnlockMutex(&captureClockMutex);
-    return bestDelay != UINT64_MAX;
+    return valid;
+}
+
+bool LiGetCaptureClockOffset(int64_t* offsetUs, uint64_t* uncertaintyUs) {
+    LI_CAPTURE_CLOCK_ESTIMATE estimate;
+    if (!LiGetCaptureClockEstimate(0, &estimate)) {
+        return false;
+    }
+    *offsetUs = estimate.offsetUs;
+    *uncertaintyUs = estimate.uncertaintyUs;
+    return true;
 }
 
 static void acceptCaptureClockReply(char* payload, size_t length, uint64_t receivedUs) {
@@ -535,20 +509,8 @@ static void acceptCaptureClockReply(char* payload, size_t length, uint64_t recei
     BbGet64(&buffer, &clientSentUs);
     BbGet64(&buffer, &hostReceivedUs);
     BbGet64(&buffer, &hostSentUs);
-    CAPTURE_CLOCK_SAMPLE sample;
-    if (!captureClockSample(clientSentUs, hostReceivedUs, hostSentUs,
-                            receivedUs, CAPTURE_CLOCK_PROBE_US, &sample)) {
-        return;
-    }
-
     PltLockMutex(&captureClockMutex);
-    if (captureClockProbePending && clientSentUs == captureClockProbeUs) {
-        captureClockProbePending = false;
-        const unsigned int slot = captureClockNext++ % (sizeof(captureClockSamples) / sizeof(captureClockSamples[0]));
-        captureClockSamples[slot].clientReceivedUs = receivedUs;
-        captureClockSamples[slot].delayUs = sample.delayUs;
-        captureClockSamples[slot].offsetUs = sample.offsetUs;
-    }
+    captureClockAccept(&captureClock, clientSentUs, hostReceivedUs, hostSentUs, receivedUs);
     PltUnlockMutex(&captureClockMutex);
 }
 
@@ -586,7 +548,8 @@ int initializeControlStream(void) {
     if (err != 0) {
         goto FailMutex;
     }
-    clearCaptureClock();
+    memset(&captureClock, 0, sizeof(captureClock));
+    captureClockReset(&captureClock);
 
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
 
@@ -1930,7 +1893,7 @@ static void controlReceiveThreadFunc(void* context) {
 
             // All below codepaths must free ctlHdr!!!
 
-            if (CaptureTimingEnabled && ctlHdr->type == CAPTURE_CLOCK_REPLY) {
+            if (CaptureTimingEnabled && encryptedControlStream && ctlHdr->type == CAPTURE_CLOCK_REPLY) {
                 acceptCaptureClockReply((char*)(ctlHdr + 1), packetLength - sizeof(*ctlHdr), captureClockReceivedUs);
                 free(ctlHdr);
                 continue;
@@ -1999,17 +1962,11 @@ static void controlReceiveThreadFunc(void* context) {
 static void sendCaptureClockProbe(void) {
     const uint64_t now = LiGetMicroseconds();
     PltLockMutex(&captureClockMutex);
-    if (captureClockProbeUs && (now < captureClockProbeUs ||
-            now - captureClockProbeUs >= CAPTURE_CLOCK_WINDOW_US)) {
-        clearCaptureClock();
-    }
-    if (captureClockProbeUs && now - captureClockProbeUs < CAPTURE_CLOCK_PROBE_US) {
-        PltUnlockMutex(&captureClockMutex);
+    const bool send = captureClockBeginProbe(&captureClock, now);
+    PltUnlockMutex(&captureClockMutex);
+    if (!send) {
         return;
     }
-    captureClockProbeUs = now;
-    captureClockProbePending = true;
-    PltUnlockMutex(&captureClockMutex);
 
     char payload[8];
     BYTE_BUFFER buffer;
