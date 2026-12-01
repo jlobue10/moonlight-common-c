@@ -268,6 +268,9 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
 
     optionHead = NULL;
     err = 0;
+    if (CaptureTimingEnabled) {
+        err |= addAttributeString(&optionHead, "x-ml-video.captureTiming", "1");
+    }
 
     if (IS_SUNSHINE()) {
         // Send client feature flags to Sunshine hosts
@@ -314,6 +317,13 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr) {
         }
         else {
             err |= addAttributeString(&optionHead, "x-ss-video[0].chromaSamplingType", "0");
+        }
+
+        // Add intra-refresh if opted in
+        if (VideoCallbacks.capabilities & CAPABILITY_INTRA_REFRESH){
+            err |= addAttributeString(&optionHead, "x-ss-video[0].intraRefresh", "1");
+        } else {
+            err |= addAttributeString(&optionHead, "x-ss-video[0].intraRefresh", "0");
         }
     }
 

@@ -11,7 +11,7 @@ for test in steam_haptic steam_settings steam_attributes hdr_state control_trunc
     # Exercise ownership and oversized-FEC admission assertions in debug builds.
     # (test_rtp_staging.c builds blocks by hand and #undefs LC_DEBUG itself before
     # including the queue, so it is deliberately not on this list.)
-    if [ "$test" = video_drain ] || [ "$test" = rtp_admission ] || [ "$test" = mouse_batching ] || [ "$test" = controller_batching ] || [ "$test" = pen_batching ] || [ "$test" = motion_admission ] || [ "$test" = video_start_unwind ] || [ "$test" = sdp_bitrate ] || [ "$test" = depacketizer_flags ] || [ "$test" = rtsp_opus_params ]; then extra_flags=-DLC_DEBUG; fi
+    if [ "$test" = video_drain ] || [ "$test" = rtp_admission ] || [ "$test" = mouse_batching ] || [ "$test" = controller_batching ] || [ "$test" = pen_batching ] || [ "$test" = motion_admission ] || [ "$test" = video_start_unwind ] || [ "$test" = sdp_bitrate ] || [ "$test" = depacketizer_flags ] || [ "$test" = rtsp_opus_params ] || [ "$test" = platform_init ]; then extra_flags=-DLC_DEBUG; fi
     # The audio queue's block invariants (validateFecBlockState, the placeholder accounting) only
     # exist in debug builds; LC_FUZZING keeps LC_ASSERT but leaves FEC_VALIDATION_MODE off so the
     # 4-shard completion checks still work.

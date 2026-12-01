@@ -16,7 +16,7 @@ static PLT_THREAD udpPingThread;
 static PLT_THREAD receiveThread;
 static PLT_THREAD decoderThread;
 
-static bool receivedDataFromPeer;
+static atomic_bool receivedDataFromPeer; // Read by stopVideoStream()
 static uint64_t firstDataTimeMs;
 static bool receivedFullFrame;
 
@@ -369,7 +369,7 @@ int readFirstFrame(void) {
 
 // Terminate the video stream
 void stopVideoStream(void) {
-    if (!receivedDataFromPeer) {
+    if (!atomic_load_explicit(&receivedDataFromPeer, memory_order_relaxed)) {
         Limelog("No video traffic was ever received from the host!\n");
     }
 
@@ -534,6 +534,6 @@ int startVideoStream(void* rendererContext, int drFlags) {
     return 0;
 }
 
-const RTP_VIDEO_STATS* LiGetRTPVideoStats(void) {
-    return &rtpQueue.stats;
+void LiGetRTPVideoStats(PRTP_VIDEO_STATS stats) {
+    RtpvGetStats(&rtpQueue, stats);
 }

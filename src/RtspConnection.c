@@ -1,5 +1,6 @@
 #include "Limelight-internal.h"
 #include "VideoFormat.h"
+#include "CaptureClock.h"
 #include "Rtsp.h"
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
@@ -676,7 +677,7 @@ static bool playStream(PRTSP_MESSAGE response, char* target, int* error) {
 }
 
 // Send RTSP ANNOUNCE message
-static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error) {
+static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error, bool pyrowaveVersionFallback) {
     RTSP_MESSAGE request;
     bool ret;
     int payloadLength;
@@ -694,6 +695,11 @@ static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error) {
             goto FreeMessage;
         }
 
+        if (pyrowaveVersionFallback) {
+            // Diagnostic only. A failed optional header allocation leaves the
+            // standard ANNOUNCE usable.
+            (void)addOption(&request, "X-Amaterasu-Codec-Fallback", "pyrowave_bitstream_mismatch");
+        }
         request.payload = getSdpPayloadForStreamConfig(rtspClientVersion, &payloadLength);
         if (request.payload == NULL) {
             goto FreeMessage;
@@ -977,13 +983,13 @@ const char* LiGetHostPyroWaveBitstreamId(void) {
 
 bool parseSdpAttributeToUInt(const char* payload, const char* name, uint32_t* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
@@ -996,13 +1002,13 @@ bool parseSdpAttributeToUInt(const char* payload, const char* name, uint32_t* va
 
 bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
@@ -1011,6 +1017,31 @@ bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
     *val = strtol(valst + 1, NULL, 0);
 
     return true;
+}
+
+bool captureTimingSupportedBySdp(const char* payload) {
+    // Capture timing changes the frame header, so require an unambiguous v1
+    // advertisement and the same encrypted ENet mode used for the clock probes.
+    if (!captureTimingRequested() || !IS_SUNSHINE() || !APP_VERSION_AT_LEAST(7, 1, 431)) {
+        return false;
+    }
+
+    const char prefix[] = "a=x-ss-video.captureTiming:";
+    bool offered = false;
+    for (const char* line = payload; line != NULL;) {
+        if (strncmp(line, prefix, sizeof(prefix) - 1) == 0) {
+            const char* value = line + sizeof(prefix) - 1;
+            if (offered || value[0] != '1' ||
+                    (value[1] != '\0' && value[1] != '\n' &&
+                     !(value[1] == '\r' && value[2] == '\n'))) {
+                return false;
+            }
+            offered = true;
+        }
+        const char* newline = strchr(line, '\n');
+        line = newline ? newline + 1 : NULL;
+    }
+    return offered;
 }
 
 // ENet RTSP is used for the GFE generations that need it; it cannot carry the
@@ -1055,8 +1086,11 @@ static void selectRtspTargetUrl(PSERVER_INFORMATION serverInfo, int videoBitrate
 // otherwise the conventional codec chain at the fallback bitrate (C42-01). Returns the
 // VIDEO_FORMAT_* the stream will use; kept apart from performRtspHandshake so a harness
 // can drive it with a scripted reply (C33-03).
-static int negotiateVideoFormat(PSERVER_INFORMATION serverInfo, PRTSP_MESSAGE response) {
+// Returns 0 when an HDR launch lost its PyroWave offer and no 10-bit codec can stand in.
+static int negotiateVideoFormat(PSERVER_INFORMATION serverInfo, PRTSP_MESSAGE response, bool* pyrowaveVersionFallback) {
     int format;
+
+    *pyrowaveVersionFallback = false;
 
     // PyroWave is selected only when the client asked for it and the server both
     // advertises SCM_PYROWAVE, offers the PYROWAVE media type, and declares
@@ -1087,10 +1121,34 @@ static int negotiateVideoFormat(PSERVER_INFORMATION serverInfo, PRTSP_MESSAGE re
             selectRtspTargetUrl(serverInfo, StreamConfig.bitrate);
         }
     }
+    bool offeredAv1 = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response->payload, "AV1/90000");
+    bool offeredHevc = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) && strstr(response->payload, "sprop-parameter-sets=AAAAAU");
+    // Amaterasu probes PyroWave for each launch, so host-wide support can outlive a
+    // failed per-launch probe (Nonary 6f05ee8). The launch's HDR mode was chosen from
+    // this same client mask: when its PyroWave offer falls through, only an HDR-capable
+    // codec may stand in for an HDR launch. Other hosts keep the plain fallback above.
+    if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) && pyroWaveFormat == 0 &&
+            strstr(response->payload, "\r\ns=Amaterasu\r\n") != NULL) {
+        *pyrowaveVersionFallback = hostPyroWaveBitstreamId[0] != '\0' &&
+            strcmp(hostPyroWaveBitstreamId, PYROWAVE_BITSTREAM_ID) != 0;
+        Limelog("PyroWave unavailable for this launch; negotiating a standard video codec\n");
+        if (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) {
+            offeredAv1 = offeredAv1 &&
+                (((serverInfo->serverCodecModeSupport & SCM_AV1_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10)) ||
+                 ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)));
+            offeredHevc = offeredHevc &&
+                (((serverInfo->serverCodecModeSupport & SCM_HEVC_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10)) ||
+                 ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT10_444)));
+            if (!offeredAv1 && !offeredHevc) {
+                Limelog("No compatible 10-bit codec in the launch offer\n");
+                return 0;
+            }
+        }
+    }
     if (pyroWaveFormat != 0) {
         format = pyroWaveFormat;
     }
-    else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response->payload, "AV1/90000")) {
+    else if (offeredAv1) {
         if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)) {
             format = VIDEO_FORMAT_AV1_HIGH10_444;
         }
@@ -1104,7 +1162,7 @@ static int negotiateVideoFormat(PSERVER_INFORMATION serverInfo, PRTSP_MESSAGE re
             format = VIDEO_FORMAT_AV1_MAIN8;
         }
     }
-    else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) && strstr(response->payload, "sprop-parameter-sets=AAAAAU")) {
+    else if (offeredHevc) {
         // The RTSP DESCRIBE reply will contain a collection of SDP media attributes that
         // describe the various supported video stream formats and include the SPS, PPS,
         // and VPS (if applicable). We will use this information to determine whether the
@@ -1143,6 +1201,7 @@ static int negotiateVideoFormat(PSERVER_INFORMATION serverInfo, PRTSP_MESSAGE re
 
 int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     int ret;
+    bool pyrowaveVersionFallback = false;
 
     LC_ASSERT(RtspPortNumber != 0);
 
@@ -1288,7 +1347,14 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                                      hostPyroWaveBitstreamId, sizeof(hostPyroWaveBitstreamId));
         }
 
-        NegotiatedVideoFormat = negotiateVideoFormat(serverInfo, &response);
+        NegotiatedVideoFormat = negotiateVideoFormat(serverInfo, &response, &pyrowaveVersionFallback);
+        if (NegotiatedVideoFormat == 0) {
+            // An HDR launch whose PyroWave offer was withdrawn and that has no
+            // 10-bit substitute (Nonary 6f05ee8).
+            freeMessage(&response);
+            ret = 406;
+            goto Exit;
+        }
 
         // Look for the SDP attribute that indicates we're dealing with a server that supports RFI
         ReferenceFrameInvalidationSupported = strstr(response.payload, "x-nv-video[0].refPicInvalidation") != NULL;
@@ -1300,6 +1366,10 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         if (!parseSdpAttributeToUInt(response.payload, "x-ss-general.featureFlags", &SunshineFeatureFlags)) {
             SunshineFeatureFlags = 0;
         }
+
+        CaptureTimingEnabled = captureTimingSupportedBySdp(response.payload);
+        Limelog("Host capture timing: %s\n", CaptureTimingEnabled ? "negotiated v1" :
+                captureTimingRequested() ? "unavailable on this host" : "disabled");
 
         // Look for the Sunshine encryption flags in the SDP attributes
         if (!parseSdpAttributeToUInt(response.payload, "x-ss-general.encryptionSupported", &EncryptionFeaturesSupported)) {
@@ -1502,7 +1572,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         RTSP_MESSAGE response;
         int error = -1;
 
-        if (!sendVideoAnnounce(&response, &error)) {
+        if (!sendVideoAnnounce(&response, &error, pyrowaveVersionFallback)) {
             Limelog("RTSP ANNOUNCE request failed: %d\n", error);
             ret = error;
             goto Exit;

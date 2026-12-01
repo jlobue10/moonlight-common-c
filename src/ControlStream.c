@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "CaptureClock.h"
 #include "ControllerHaptics.h"
 #include "ControllerSpeakerPcm.h"
 
@@ -127,7 +128,7 @@ static uint32_t lastSeenFrame;
 static bool stopping;
 static bool disconnectPending;
 static bool encryptedControlStream;
-static bool hdrEnabled;
+static atomic_bool hdrEnabled;
 static SS_HDR_METADATA hdrMetadata;
 
 // Server-command lifetime gate. Unlike our worker threads, API callers are not
@@ -236,6 +237,9 @@ static int lastIntervalLossPercentage;
 static int lastConnectionStatusUpdate;
 static uint32_t currentEnetSequenceNumber;
 static uint64_t firstFrameTimeMs;
+
+static atomic_uint lastEnetRtt;
+static atomic_uint lastEnetRttVariance;
 
 static LINKED_BLOCKING_QUEUE referenceFrameControlQueue;
 static LINKED_BLOCKING_QUEUE frameFecStatusQueue;
@@ -457,6 +461,59 @@ static bool supportsIdrFrameRequest;
 #define LOSS_REPORT_INTERVAL_MS 50
 #define PERIODIC_PING_INTERVAL_MS 100
 
+#define CAPTURE_CLOCK_REQUEST 0x5510
+#define CAPTURE_CLOCK_REPLY 0x5511
+static PLT_MUTEX captureClockMutex;
+static CAPTURE_CLOCK_TRACKER captureClock;
+
+void LiResetCaptureClock(void) {
+    if (!CaptureTimingEnabled) {
+        return;
+    }
+    PltLockMutex(&captureClockMutex);
+    captureClockReset(&captureClock);
+    PltUnlockMutex(&captureClockMutex);
+}
+
+bool LiIsCaptureTimingEnabled(void) {
+    return CaptureTimingEnabled;
+}
+
+bool LiGetCaptureClockEstimate(uint64_t hostCaptureUs, LI_CAPTURE_CLOCK_ESTIMATE* estimate) {
+    if (!CaptureTimingEnabled) {
+        return false;
+    }
+    PltLockMutex(&captureClockMutex);
+    const bool valid = captureClockSelect(&captureClock, LiGetMicroseconds(), hostCaptureUs, estimate);
+    PltUnlockMutex(&captureClockMutex);
+    return valid;
+}
+
+bool LiGetCaptureClockOffset(int64_t* offsetUs, uint64_t* uncertaintyUs) {
+    LI_CAPTURE_CLOCK_ESTIMATE estimate;
+    if (!LiGetCaptureClockEstimate(0, &estimate)) {
+        return false;
+    }
+    *offsetUs = estimate.offsetUs;
+    *uncertaintyUs = estimate.uncertaintyUs;
+    return true;
+}
+
+static void acceptCaptureClockReply(char* payload, size_t length, uint64_t receivedUs) {
+    BYTE_BUFFER buffer;
+    uint64_t clientSentUs, hostReceivedUs, hostSentUs;
+    if (length != 24) {
+        return;
+    }
+    BbInitializeWrappedBuffer(&buffer, payload, 0, (int)length, BYTE_ORDER_LITTLE);
+    BbGet64(&buffer, &clientSentUs);
+    BbGet64(&buffer, &hostReceivedUs);
+    BbGet64(&buffer, &hostSentUs);
+    PltLockMutex(&captureClockMutex);
+    captureClockAccept(&captureClock, clientSentUs, hostReceivedUs, hostSentUs, receivedUs);
+    PltUnlockMutex(&captureClockMutex);
+}
+
 // Initializes the control stream
 int initializeControlStream(void) {
     int err;
@@ -487,6 +544,12 @@ int initializeControlStream(void) {
     if (err != 0) {
         goto FailAsyncQueue;
     }
+    err = PltCreateMutex(&captureClockMutex);
+    if (err != 0) {
+        goto FailMutex;
+    }
+    memset(&captureClock, 0, sizeof(captureClock));
+    captureClockReset(&captureClock);
 
     encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
 
@@ -523,6 +586,9 @@ int initializeControlStream(void) {
         }
     }
 
+    atomic_store_explicit(&lastEnetRtt, 0, memory_order_relaxed);
+    atomic_store_explicit(&lastEnetRttVariance, 0, memory_order_relaxed);
+
     lastGoodFrame = 0;
     lastSeenFrame = 0;
     disconnectPending = false;
@@ -541,7 +607,7 @@ int initializeControlStream(void) {
         PltDestroyCryptoContext(decryptionCtx);
         encryptionCtx = decryptionCtx = NULL;
         err = -1;
-        goto FailMutex;
+        goto FailCaptureClockMutex;
     }
     const SS_HDR_METADATA emptyHdrMetadata = {0};
     publishHdrState(false, &emptyHdrMetadata);
@@ -550,6 +616,8 @@ int initializeControlStream(void) {
 
     // The failed stage is not destroyed by LiStopConnection(). Unwind only
     // resources whose initialization completed, in reverse acquisition order.
+FailCaptureClockMutex:
+    PltDeleteMutex(&captureClockMutex);
 FailMutex:
     PltDeleteMutex(&enetMutex);
 FailAsyncQueue:
@@ -588,6 +656,8 @@ void destroyControlStream(void) {
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&frameFecStatusQueue));
     freeBasicLbqList(LbqDestroyLinkedBlockingQueue(&asyncCallbackQueue));
 
+    CaptureTimingEnabled = false;
+    PltDeleteMutex(&captureClockMutex);
     PltDeleteMutex(&enetMutex);
 }
 
@@ -598,14 +668,17 @@ static void queueFrameInvalidationTuple(uint32_t startFrame, uint32_t endFrame) 
         PQUEUED_REFERENCE_FRAME_CONTROL qfit;
         qfit = malloc(sizeof(*qfit));
         if (qfit != NULL) {
+            int err;
+
             *qfit = (QUEUED_REFERENCE_FRAME_CONTROL){
                 .startFrame = startFrame,
                 .endFrame = endFrame,
                 .invalidate = true,
             };
-            if (LbqOfferQueueItem(&referenceFrameControlQueue, qfit, &qfit->entry) == LBQ_BOUND_EXCEEDED) {
-                // Too many invalidation tuples, so we need an IDR frame now
-                Limelog("RFI range list reached maximum size limit\n");
+
+            err = LbqOfferQueueItem(&referenceFrameControlQueue, qfit, &qfit->entry);
+            if (err != LBQ_SUCCESS) {
+                Limelog("Failed to queue RFI range: %d\n", err);
                 free(qfit);
                 LiRequestIdrFrame();
             }
@@ -645,14 +718,18 @@ void connectionReceivedCompleteFrame(uint32_t frameIndex, bool frameIsLTR) {
         PQUEUED_REFERENCE_FRAME_CONTROL qfit;
         qfit = malloc(sizeof(*qfit));
         if (qfit != NULL) {
+            int err;
+
             *qfit = (QUEUED_REFERENCE_FRAME_CONTROL){
                 .startFrame = frameIndex,
                 .invalidate = false,
             };
-            if (LbqOfferQueueItem(&referenceFrameControlQueue, qfit, &qfit->entry) == LBQ_BOUND_EXCEEDED) {
+
+            err = LbqOfferQueueItem(&referenceFrameControlQueue, qfit, &qfit->entry);
+            if (err != LBQ_SUCCESS) {
                 // This shouldn't happen and indicates that something has gone wrong with the queue
                 LC_ASSERT(false);
-                Limelog("Couldn't queue LTR ACK because the list has reached maximum size limit\n");
+                Limelog("Couldn't queue LTR ACK: %d\n", err);
                 free(qfit);
                 LiRequestIdrFrame();
             }
@@ -670,14 +747,14 @@ void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
     PQUEUED_FRAME_FEC_STATUS queuedFecStatus = malloc(sizeof(*queuedFecStatus));
     if (queuedFecStatus != NULL) {
         queuedFecStatus->fecStatus = *fecStatus;
-        if (LbqOfferQueueItem(&frameFecStatusQueue, queuedFecStatus, &queuedFecStatus->entry) == LBQ_BOUND_EXCEEDED) {
+        if (LbqOfferQueueItem(&frameFecStatusQueue, queuedFecStatus, &queuedFecStatus->entry) != LBQ_SUCCESS) {
             free(queuedFecStatus);
         }
     }
 }
 
 void connectionSawFrame(uint32_t frameIndex) {
-    LC_ASSERT_VT(!isBefore16(frameIndex, lastSeenFrame));
+    LC_ASSERT_VT(!isBefore32(frameIndex, lastSeenFrame));
 
     uint64_t now = PltGetMillis();
 
@@ -1732,6 +1809,7 @@ static void controlReceiveThreadFunc(void* context) {
         }
 
         if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+            const uint64_t captureClockReceivedUs = CaptureTimingEnabled ? LiGetMicroseconds() : 0;
             PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr;
             int packetLength;
 
@@ -1815,6 +1893,12 @@ static void controlReceiveThreadFunc(void* context) {
 
             // All below codepaths must free ctlHdr!!!
 
+            if (CaptureTimingEnabled && encryptedControlStream && ctlHdr->type == CAPTURE_CLOCK_REPLY) {
+                acceptCaptureClockReply((char*)(ctlHdr + 1), packetLength - sizeof(*ctlHdr), captureClockReceivedUs);
+                free(ctlHdr);
+                continue;
+            }
+
             // Process HDR data immediately to update global HDR enabled state and HDR metadata.
             // The actual client callback will be invoked in the async callback thread.
             if (ctlHdr->type == packetTypes[IDX_HDR_INFO]) {
@@ -1875,6 +1959,23 @@ static void controlReceiveThreadFunc(void* context) {
     }
 }
 
+static void sendCaptureClockProbe(void) {
+    const uint64_t now = LiGetMicroseconds();
+    PltLockMutex(&captureClockMutex);
+    const bool send = captureClockBeginProbe(&captureClock, now);
+    PltUnlockMutex(&captureClockMutex);
+    if (!send) {
+        return;
+    }
+
+    char payload[8];
+    BYTE_BUFFER buffer;
+    BbInitializeWrappedBuffer(&buffer, payload, 0, sizeof(payload), BYTE_ORDER_LITTLE);
+    BbPut64(&buffer, now);
+    sendMessageEnet(CAPTURE_CLOCK_REQUEST, sizeof(payload), payload, CTRL_CHANNEL_GENERIC,
+                    ENET_PACKET_FLAG_UNSEQUENCED, false);
+}
+
 static void lossStatsThreadFunc(void* context) {
     BYTE_BUFFER byteBuffer;
 
@@ -1886,6 +1987,9 @@ static void lossStatsThreadFunc(void* context) {
         BbPut32(&byteBuffer, 0); // Timestamp?
 
         while (!PltIsThreadInterrupted(&lossStatsThread)) {
+            if (CaptureTimingEnabled) {
+                sendCaptureClockProbe();
+            }
             // For Sunshine servers, send the more detailed per-frame FEC messages
             if (IS_SUNSHINE()) {
                 PQUEUED_FRAME_FEC_STATUS queuedFrameStatus;
@@ -2216,25 +2320,34 @@ bool isControlDataInTransit(void) {
 }
 
 bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance) {
-    bool ret = false;
-
-    // We do not acquire enetMutex here because we're just reading metrics
-    // and observing a torn write every once in a while is totally fine.
-    // The peer pointer points to memory reserved inside the client object,
-    // so it's guaranteed that it will never go away underneath us.
-    if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED) {
-        if (estimatedRtt != NULL) {
-            *estimatedRtt = peer->roundTripTime;
+    // Opportunistically update the cached RTT stats if nobody is using ENet right now
+    if (PltTryLockMutex(&enetMutex)) {
+        if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED) {
+            atomic_store_explicit(&lastEnetRttVariance, peer->roundTripTimeVariance, memory_order_relaxed);
+            atomic_store_explicit(&lastEnetRtt, peer->roundTripTime, memory_order_release);
+        }
+        else {
+            atomic_store_explicit(&lastEnetRttVariance, 0, memory_order_relaxed);
+            atomic_store_explicit(&lastEnetRtt, 0, memory_order_release);
         }
 
-        if (estimatedRttVariance != NULL) {
-            *estimatedRttVariance = peer->roundTripTimeVariance;
-        }
-
-        ret = true;
+        PltUnlockMutex(&enetMutex);
     }
 
-    return ret;
+    // Return the cached values to the caller (if present)
+    uint32_t lastRtt = atomic_load_explicit(&lastEnetRtt, memory_order_acquire);
+    if (lastRtt == 0) {
+        return false;
+    }
+
+    if (estimatedRtt != NULL) {
+        *estimatedRtt = lastRtt;
+    }
+    if (estimatedRttVariance != NULL) {
+        *estimatedRttVariance = atomic_load_explicit(&lastEnetRttVariance, memory_order_relaxed);
+    }
+
+    return true;
 }
 
 // Starts the control stream

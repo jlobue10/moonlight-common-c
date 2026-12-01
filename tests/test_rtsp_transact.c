@@ -145,9 +145,32 @@ static bool describe(int scriptMode, int fallbackBitrate, int* format, int* erro
     if (!ok) {
         return false;
     }
-    *format = negotiateVideoFormat(&serverInfo, &response);
+    bool versionFallback;
+    *format = negotiateVideoFormat(&serverInfo, &response, &versionFallback);
     freeMessage(&response);
     return true;
+}
+
+// Negotiation against a DESCRIBE payload alone: the per-launch PyroWave offer (Nonary 6f05ee8).
+static int negotiateSdp(const char* sdp, const char* hostBitstreamId, int clientFormats, int serverModes, bool* versionFallback) {
+    SERVER_INFORMATION serverInfo;
+    RTSP_MESSAGE response;
+    memset(&serverInfo, 0, sizeof(serverInfo));
+    serverInfo.rtspSessionUrl = "rtsp://10.0.0.5:48010";
+    serverInfo.serverCodecModeSupport = serverModes;
+    memset(&StreamConfig, 0, sizeof(StreamConfig));
+    StreamConfig.supportedVideoFormats = clientFormats;
+    StreamConfig.bitrate = 300000;
+    StreamConfig.pyroWaveFallbackBitrate = 40000;
+    StreamConfig.audioConfiguration = AUDIO_CONFIGURATION_STEREO;
+    StreamConfig.streamingRemotely = STREAM_CFG_LOCAL;
+    StreamConfig.width = 1920;
+    StreamConfig.height = 1080;
+    memset(&response, 0, sizeof(response));
+    response.payload = (char*)sdp;
+    response.payloadLength = (int)strlen(sdp);
+    snprintf(hostPyroWaveBitstreamId, sizeof(hostPyroWaveBitstreamId), "%s", hostBitstreamId);
+    return negotiateVideoFormat(&serverInfo, &response, versionFallback);
 }
 
 // Heap copy without the terminating NUL, as the ENet packet buffer is (ASan checks the bound).
@@ -166,6 +189,24 @@ int main(void) {
     int format = 0;
     AddrLen = sizeof(struct sockaddr_in);
     RtspPortNumber = 48010;
+
+    {
+        static const char amaterasu[] = "v=0\r\ns=Amaterasu\r\na=rtpmap:98 AV1/90000\r\n";
+        static const char other[] = "v=0\r\ns=Vibepollo\r\na=rtpmap:98 AV1/90000\r\n";
+        const int hdrClient = VIDEO_FORMAT_H264 | VIDEO_FORMAT_AV1_MAIN8 | VIDEO_FORMAT_AV1_MAIN10 | VIDEO_FORMAT_PYROWAVE | VIDEO_FORMAT_PYROWAVE_HDR10;
+        const int hdrHost = SCM_H264 | SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_PYROWAVE | SCM_PYROWAVE_HDR10;
+        bool versionFallback = true;
+        check(negotiateSdp(amaterasu, "", hdrClient, hdrHost, &versionFallback) == VIDEO_FORMAT_AV1_MAIN10 && !versionFallback,
+              "an HDR launch without a PyroWave offer falls back to a 10-bit codec");
+        check(negotiateSdp(amaterasu, "deadbeef", hdrClient, hdrHost, &versionFallback) == VIDEO_FORMAT_AV1_MAIN10 && versionFallback,
+              "a different PyroWave bitstream revision is reported as a version fallback");
+        check(negotiateSdp(amaterasu, "", hdrClient, hdrHost & ~SCM_AV1_MAIN10, &versionFallback) == 0,
+              "an HDR launch with no 10-bit substitute is refused");
+        check(negotiateSdp(amaterasu, "", hdrClient & ~(VIDEO_FORMAT_AV1_MAIN10 | VIDEO_FORMAT_PYROWAVE_HDR10), hdrHost, &versionFallback) == VIDEO_FORMAT_AV1_MAIN8,
+              "an SDR launch without a PyroWave offer falls back to any offered codec");
+        check(negotiateSdp(other, "", hdrClient, hdrHost & ~SCM_AV1_MAIN10, &versionFallback) == VIDEO_FORMAT_AV1_MAIN8 && !versionFallback,
+              "hosts without a per-launch offer keep the plain conventional fallback");
+    }
 
     check(transact(0, &error) && recvs == 2 && closes == 1, "a reply that arrives at once is parsed and the socket is closed");
 

@@ -24,7 +24,7 @@ ConnListenerControllerSpeakerPcm ControllerSpeakerPcmCallback;
 DECODER_RENDERER_CALLBACKS VideoCallbacks;
 AUDIO_RENDERER_CALLBACKS AudioCallbacks;
 int NegotiatedVideoFormat;
-volatile bool ConnectionInterrupted;
+atomic_bool ConnectionInterrupted;
 bool HighQualitySurroundSupported;
 bool HighQualitySurroundEnabled;
 OPUS_MULTISTREAM_CONFIGURATION NormalQualityOpusConfig;
@@ -40,6 +40,7 @@ SS_PING AudioPingPayload;
 SS_PING VideoPingPayload;
 uint32_t ControlConnectData;
 uint32_t SunshineFeatureFlags;
+bool CaptureTimingEnabled;
 uint32_t EncryptionFeaturesSupported;
 uint32_t EncryptionFeaturesRequested;
 uint32_t EncryptionFeaturesEnabled;
@@ -224,7 +225,7 @@ static bool parseRtspPortNumberFromUrl(const char* rtspSessionUrl, uint16_t* por
     }
 
     // Pick the last colon in the string to match the port number
-    char* portNumberStart = strrchr(rtspSessionUrl, ':');
+    const char* portNumberStart = strrchr(rtspSessionUrl, ':');
     if (portNumberStart == NULL) {
         return false;
     }
