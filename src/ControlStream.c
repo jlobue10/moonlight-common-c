@@ -1303,6 +1303,26 @@ static bool sendMessageAndDiscardReply(short ptype, unsigned int paylen, const v
 // This intercept function drops disconnect events to allow us to process
 // pending receives first. It works around what appears to be a bug in ENet
 // where pending disconnects can cause loss of unprocessed received data.
+// ENet's packet throttle is its congestion control for unreliable packets. Whenever a round
+// trip takes longer than the best mean of the last 5 seconds plus twice the variance, ENet
+// discards a share of the unreliable packets it is asked to send (1 in 32 after one such round
+// trip, more with each further one) and it only stops after as many round trips at or below
+// that best. On Wi-Fi and through a VPN that happens all the time.
+//
+// What we send unreliably is input that describes movement: touch, pen, controller touchpad
+// and motion packets of a few dozen bytes, a tiny share of the traffic, so sending fewer of
+// them relieves nothing. Their timing matters to the host, though. A host that builds a Steam
+// Controller report from each touchpad packet repeats the old position when one goes missing,
+// and the next packet then carries twice the travel right behind that repeat: Steam reads a
+// flick. So the throttle stays fully open. With a deceleration of zero no round trip lowers it.
+//
+// Only this side's values change, and only once the connection is verified: ENet compares the
+// throttle settings of both sides during the handshake. The host's sending is left as it was.
+static void keepUnreliableEnetPackets(ENetPeer* enetPeer) {
+    enetPeer->packetThrottleDeceleration = 0;
+    enetPeer->packetThrottle = enetPeer->packetThrottleLimit;
+}
+
 static int ignoreDisconnectIntercept(ENetHost* host, ENetEvent* event) {
     if (host->receivedDataLength >= sizeof(ENetProtocolCommandHeader)) {
         ENetProtocolHeader* protoHeader = (ENetProtocolHeader*)host->receivedData;
@@ -2440,6 +2460,9 @@ int startControlStream(void) {
         // Set the peer timeout to 10 seconds and limit backoff to 2x RTT
         enet_peer_timeout(peer, 2, 10000, 10000);
 #endif
+
+        // Never let ENet discard input packets before they are sent
+        keepUnreliableEnetPackets(peer);
     }
     else {
         // NB: Do NOT use ControlPortNumber here. 47995 is correct for these old versions.
