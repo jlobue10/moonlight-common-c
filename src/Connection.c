@@ -20,6 +20,8 @@ int AppVersionQuad[4];
 STREAM_CONFIGURATION StreamConfig;
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 ConnListenerControllerSpeakerPcm ControllerSpeakerPcmCallback;
+ConnListenerDualSenseOutput DualSenseOutputCallback;
+bool ControllerMicEnabled;
 DECODER_RENDERER_CALLBACKS VideoCallbacks;
 AUDIO_RENDERER_CALLBACKS AudioCallbacks;
 int NegotiatedVideoFormat;
@@ -683,6 +685,14 @@ int LiStartConnectionWithSpeakerPcm(PSERVER_INFORMATION serverInfo, PSTREAM_CONF
     ConnListenerControllerSpeakerPcm speakerPcmCallback) {
     return LiStartConnectionInternal(serverInfo, streamConfig, clCallbacks, drCallbacks, arCallbacks, renderContext,
         drFlags, audioContext, arFlags, speakerPcmCallback);
+}
+
+void LiSetDualSenseOutputCallback(ConnListenerDualSenseOutput callback) {
+    DualSenseOutputCallback = callback;
+}
+
+void LiSetControllerMicEnabled(bool enabled) {
+    ControllerMicEnabled = enabled;
 }
 
 const char* LiGetLaunchUrlQueryParameters(void) {
