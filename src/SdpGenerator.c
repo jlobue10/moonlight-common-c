@@ -246,26 +246,26 @@ static PSDP_OPTION getAttributesList(void) {
     // We don't support dynamic bitrate scaling properly (it tends to bounce between min and max and never
     // settle on the optimal bitrate if it's somewhere in the middle), so we'll just latch the bitrate
     // to the requested value.
-        snprintf(payloadStr, sizeof(payloadStr), "%d", adjustedBitrate);
+    snprintf(payloadStr, sizeof(payloadStr), "%d", adjustedBitrate);
 
-        err |= addAttributeString(&optionHead, "x-nv-video[0].initialBitrateKbps", payloadStr);
-        err |= addAttributeString(&optionHead, "x-nv-video[0].initialPeakBitrateKbps", payloadStr);
+    err |= addAttributeString(&optionHead, "x-nv-video[0].initialBitrateKbps", payloadStr);
+    err |= addAttributeString(&optionHead, "x-nv-video[0].initialPeakBitrateKbps", payloadStr);
 
-        err |= addAttributeString(&optionHead, "x-nv-vqos[0].bw.minimumBitrateKbps", payloadStr);
-        err |= addAttributeString(&optionHead, "x-nv-vqos[0].bw.maximumBitrateKbps", payloadStr);
+    err |= addAttributeString(&optionHead, "x-nv-vqos[0].bw.minimumBitrateKbps", payloadStr);
+    err |= addAttributeString(&optionHead, "x-nv-vqos[0].bw.maximumBitrateKbps", payloadStr);
 
         // Send the configured bitrate to Sunshine hosts, so they can adjust for dynamic FEC percentage.
         // Vibepollo rejects the ANNOUNCE (400, no fallback) above 800000 kbps; a PyroWave budget
         // at 4K120 and a high bits-per-pixel setting exceeds that, so cap what we advertise.
-        if (IS_SUNSHINE()) {
+    if (IS_SUNSHINE()) {
             unsigned int configuredBitrateKbps = StreamConfig.bitrate;
             if (configuredBitrateKbps > 800000) {
                 Limelog("Capping advertised configured bitrate from %u to 800000 kbps\n", configuredBitrateKbps);
                 configuredBitrateKbps = 800000;
             }
             snprintf(payloadStr, sizeof(payloadStr), "%u", configuredBitrateKbps);
-            err |= addAttributeString(&optionHead, "x-ml-video.configuredBitrateKbps", payloadStr);
-        }
+        err |= addAttributeString(&optionHead, "x-ml-video.configuredBitrateKbps", payloadStr);
+    }
     
     // FEC must be enabled for proper packet sequencing to be done by RTP FEC queue
     err |= addAttributeString(&optionHead, "x-nv-vqos[0].fec.enable", "1");
@@ -346,16 +346,16 @@ static PSDP_OPTION getAttributesList(void) {
     audioChannelCount = CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(StreamConfig.audioConfiguration);
     audioChannelMask = CHANNEL_MASK_FROM_AUDIO_CONFIGURATION(StreamConfig.audioConfiguration);
 
-        unsigned char slicesPerFrame;
+    unsigned char slicesPerFrame;
 
-        // Use slicing for increased performance on some decoders
-        slicesPerFrame = (unsigned char)(VideoCallbacks.capabilities >> 24);
-        if (slicesPerFrame == 0) {
-            // If not using slicing, we request 1 slice per frame
-            slicesPerFrame = 1;
-        }
-        snprintf(payloadStr, sizeof(payloadStr), "%d", slicesPerFrame);
-        err |= addAttributeString(&optionHead, "x-nv-video[0].videoEncoderSlicesPerFrame", payloadStr);
+    // Use slicing for increased performance on some decoders
+    slicesPerFrame = (unsigned char)(VideoCallbacks.capabilities >> 24);
+    if (slicesPerFrame == 0) {
+        // If not using slicing, we request 1 slice per frame
+        slicesPerFrame = 1;
+    }
+    snprintf(payloadStr, sizeof(payloadStr), "%d", slicesPerFrame);
+    err |= addAttributeString(&optionHead, "x-nv-video[0].videoEncoderSlicesPerFrame", payloadStr);
 
         if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
             // The PyroWave wire format uses its own packet decoder and is not an AV1 bitstream.
@@ -389,91 +389,91 @@ static PSDP_OPTION getAttributesList(void) {
             }
         }
         else if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P)) {
-            // Sunshine codec extensions use GameStream framing and shared wire identifiers.
-            snprintf(payloadStr, sizeof(payloadStr), "%d", getVideoBitStreamFormat(NegotiatedVideoFormat));
-            if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P)) {
-                err |= addAttributeString(&optionHead, "x-nv-clientSupportHevc", "0");
-            }
-            err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", payloadStr);
-        }
-        else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H265) {
-            err |= addAttributeString(&optionHead, "x-nv-clientSupportHevc", "1");
-            err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "1");
-        }
-        else {
+        // Sunshine codec extensions use GameStream framing and shared wire identifiers.
+        snprintf(payloadStr, sizeof(payloadStr), "%d", getVideoBitStreamFormat(NegotiatedVideoFormat));
+        if (NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P)) {
             err |= addAttributeString(&optionHead, "x-nv-clientSupportHevc", "0");
-            err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "0");
         }
+        err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", payloadStr);
+    }
+    else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H265) {
+        err |= addAttributeString(&optionHead, "x-nv-clientSupportHevc", "1");
+        err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "1");
+    }
+    else {
+        err |= addAttributeString(&optionHead, "x-nv-clientSupportHevc", "0");
+        err |= addAttributeString(&optionHead, "x-nv-vqos[0].bitStreamFormat", "0");
+    }
 
     // Enable HDR if requested (VIDEO_FORMAT_MASK_10BIT covers the PyroWave 10-bit profiles)
-            if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_10BIT) {
-                err |= addAttributeString(&optionHead, "x-nv-video[0].dynamicRangeMode", "1");
-            }
-            else {
-                err |= addAttributeString(&optionHead, "x-nv-video[0].dynamicRangeMode", "0");
-            }
+    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_10BIT) {
+        err |= addAttributeString(&optionHead, "x-nv-video[0].dynamicRangeMode", "1");
+    }
+    else {
+        err |= addAttributeString(&optionHead, "x-nv-video[0].dynamicRangeMode", "0");
+    }
 
-            // If the decoder supports reference frame invalidation, that indicates it also supports
-            // the maximum number of reference frames allowed by the codec. Even if we can't use RFI
-            // due to lack of host support, we can still allow the host to pick a number of reference
-            // frames greater than 1 to improve encoding efficiency.
-            if (isReferenceFrameInvalidationSupportedByDecoder()) {
-                err |= addAttributeString(&optionHead, "x-nv-video[0].maxNumReferenceFrames", "0");
-            }
-            else {
-                // Restrict the video stream to 1 reference frame if we're not using
-                // reference frame invalidation. This helps to improve compatibility with
-                // some decoders that don't like the default of having 16 reference frames.
-                err |= addAttributeString(&optionHead, "x-nv-video[0].maxNumReferenceFrames", "1");
-            }
+    // If the decoder supports reference frame invalidation, that indicates it also supports
+    // the maximum number of reference frames allowed by the codec. Even if we can't use RFI
+    // due to lack of host support, we can still allow the host to pick a number of reference
+    // frames greater than 1 to improve encoding efficiency.
+    if (isReferenceFrameInvalidationSupportedByDecoder()) {
+        err |= addAttributeString(&optionHead, "x-nv-video[0].maxNumReferenceFrames", "0");
+    }
+    else {
+        // Restrict the video stream to 1 reference frame if we're not using
+        // reference frame invalidation. This helps to improve compatibility with
+        // some decoders that don't like the default of having 16 reference frames.
+        err |= addAttributeString(&optionHead, "x-nv-video[0].maxNumReferenceFrames", "1");
+    }
 
-            snprintf(payloadStr, sizeof(payloadStr), "%d", StreamConfig.clientRefreshRateX100);
-            err |= addAttributeString(&optionHead, "x-nv-video[0].clientRefreshRateX100", payloadStr);
+    snprintf(payloadStr, sizeof(payloadStr), "%d", StreamConfig.clientRefreshRateX100);
+    err |= addAttributeString(&optionHead, "x-nv-video[0].clientRefreshRateX100", payloadStr);
 
-        snprintf(payloadStr, sizeof(payloadStr), "%d", audioChannelCount);
-        err |= addAttributeString(&optionHead, "x-nv-audio.surround.numChannels", payloadStr);
-        snprintf(payloadStr, sizeof(payloadStr), "%d", audioChannelMask);
-        err |= addAttributeString(&optionHead, "x-nv-audio.surround.channelMask", payloadStr);
-        if (audioChannelCount > 2) {
-            err |= addAttributeString(&optionHead, "x-nv-audio.surround.enable", "1");
+    snprintf(payloadStr, sizeof(payloadStr), "%d", audioChannelCount);
+    err |= addAttributeString(&optionHead, "x-nv-audio.surround.numChannels", payloadStr);
+    snprintf(payloadStr, sizeof(payloadStr), "%d", audioChannelMask);
+    err |= addAttributeString(&optionHead, "x-nv-audio.surround.channelMask", payloadStr);
+    if (audioChannelCount > 2) {
+        err |= addAttributeString(&optionHead, "x-nv-audio.surround.enable", "1");
+    }
+    else {
+        err |= addAttributeString(&optionHead, "x-nv-audio.surround.enable", "0");
+    }
+
+    if (StreamConfig.bitrate >= HIGH_AUDIO_BITRATE_THRESHOLD && audioChannelCount > 2 &&
+            HighQualitySurroundSupported && (AudioCallbacks.capabilities & CAPABILITY_SLOW_OPUS_DECODER) == 0) {
+        // Enable high quality mode for surround sound
+        err |= addAttributeString(&optionHead, "x-nv-audio.surround.AudioQuality", "1");
+
+        // Let the audio stream code know that it needs to disable coupled streams when
+        // decoding this audio stream.
+        HighQualitySurroundEnabled = true;
+
+        // Use 5 ms frames since we don't have a slow decoder
+        AudioPacketDuration = 5;
+    }
+    else {
+        err |= addAttributeString(&optionHead, "x-nv-audio.surround.AudioQuality", "0");
+        HighQualitySurroundEnabled = false;
+
+        if ((AudioCallbacks.capabilities & CAPABILITY_SLOW_OPUS_DECODER) ||
+                 ((AudioCallbacks.capabilities & CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION) != 0 &&
+                   StreamConfig.bitrate < LOW_AUDIO_BITRATE_TRESHOLD)) {
+            // Use 10 ms packets for slow devices and networks to balance latency and bandwidth usage
+            AudioPacketDuration = 10;
         }
         else {
-            err |= addAttributeString(&optionHead, "x-nv-audio.surround.enable", "0");
-        }
-
-        if (StreamConfig.bitrate >= HIGH_AUDIO_BITRATE_THRESHOLD && audioChannelCount > 2 &&
-                HighQualitySurroundSupported && (AudioCallbacks.capabilities & CAPABILITY_SLOW_OPUS_DECODER) == 0) {
-            // Enable high quality mode for surround sound
-            err |= addAttributeString(&optionHead, "x-nv-audio.surround.AudioQuality", "1");
-
-            // Let the audio stream code know that it needs to disable coupled streams when
-            // decoding this audio stream.
-            HighQualitySurroundEnabled = true;
-
-            // Use 5 ms frames since we don't have a slow decoder
+            // Use 5 ms packets by default for lowest latency
             AudioPacketDuration = 5;
         }
-        else {
-            err |= addAttributeString(&optionHead, "x-nv-audio.surround.AudioQuality", "0");
-            HighQualitySurroundEnabled = false;
+    }
 
-            if ((AudioCallbacks.capabilities & CAPABILITY_SLOW_OPUS_DECODER) ||
-                     ((AudioCallbacks.capabilities & CAPABILITY_SUPPORTS_ARBITRARY_AUDIO_DURATION) != 0 &&
-                       StreamConfig.bitrate < LOW_AUDIO_BITRATE_TRESHOLD)) {
-                // Use 10 ms packets for slow devices and networks to balance latency and bandwidth usage
-                AudioPacketDuration = 10;
-            }
-            else {
-                // Use 5 ms packets by default for lowest latency
-                AudioPacketDuration = 5;
-            }
-        }
+    snprintf(payloadStr, sizeof(payloadStr), "%d", AudioPacketDuration);
+    err |= addAttributeString(&optionHead, "x-nv-aqos.packetDuration", payloadStr);
 
-        snprintf(payloadStr, sizeof(payloadStr), "%d", AudioPacketDuration);
-        err |= addAttributeString(&optionHead, "x-nv-aqos.packetDuration", payloadStr);
-
-        snprintf(payloadStr, sizeof(payloadStr), "%d", (StreamConfig.colorSpace << 1) | StreamConfig.colorRange);
-        err |= addAttributeString(&optionHead, "x-nv-video[0].encoderCscMode", payloadStr);
+    snprintf(payloadStr, sizeof(payloadStr), "%d", (StreamConfig.colorSpace << 1) | StreamConfig.colorRange);
+    err |= addAttributeString(&optionHead, "x-nv-video[0].encoderCscMode", payloadStr);
 
     if (err == 0) {
         return optionHead;

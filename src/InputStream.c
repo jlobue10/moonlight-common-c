@@ -214,16 +214,16 @@ static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
 
     // The entire control stream is encrypted, so we send the plaintext packet
     // through and the control stream code will do the encryption.
-        err = (SOCK_RET)sendInputPacketOnControlStream((unsigned char*)&holder->packet,
-                                                        PACKET_SIZE(holder),
-                                                        holder->channelId,
-                                                        holder->enetPacketFlags,
-                                                        moreData || LbqGetItemCount(&packetQueue) > 0);
-        if (err < 0) {
-            Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", (int) err);
-            ListenerCallbacks.connectionTerminated(err);
-            return false;
-        }
+    err = (SOCK_RET)sendInputPacketOnControlStream((unsigned char*)&holder->packet,
+                                                    PACKET_SIZE(holder),
+                                                    holder->channelId,
+                                                    holder->enetPacketFlags,
+                                                    moreData || LbqGetItemCount(&packetQueue) > 0);
+    if (err < 0) {
+        Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", (int) err);
+        ListenerCallbacks.connectionTerminated(err);
+        return false;
+    }
 
     return true;
 }
@@ -1041,27 +1041,27 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
         // Populate the constant fields before enqueuing to avoid a data race with
         // the input stream thread which reads the magic and controller number
         // values prior to acquiring the batchedInputMutex.
-            holder->packet.multiController.header.size = BE32(sizeof(NV_MULTI_CONTROLLER_PACKET) - sizeof(uint32_t));
-                holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC);
-            holder->packet.multiController.headerB = LE16(MC_HEADER_B);
-            holder->packet.multiController.controllerNumber = LE16(controllerNumber);
-            holder->packet.multiController.midB = LE16(MC_MID_B);
-            holder->packet.multiController.buttonFlags = LE16((short)buttonFlags);
-            holder->packet.multiController.tailA = LE16(MC_TAIL_A);
-            holder->packet.multiController.buttonFlags2 = IS_SUNSHINE() ? LE16((short)(buttonFlags >> 16)) : 0;
-            holder->packet.multiController.tailB = LE16(MC_TAIL_B);
+        holder->packet.multiController.header.size = BE32(sizeof(NV_MULTI_CONTROLLER_PACKET) - sizeof(uint32_t));
+        holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC);
+        holder->packet.multiController.headerB = LE16(MC_HEADER_B);
+        holder->packet.multiController.controllerNumber = LE16(controllerNumber);
+        holder->packet.multiController.midB = LE16(MC_MID_B);
+        holder->packet.multiController.buttonFlags = LE16((short)buttonFlags);
+        holder->packet.multiController.tailA = LE16(MC_TAIL_A);
+        holder->packet.multiController.buttonFlags2 = IS_SUNSHINE() ? LE16((short)(buttonFlags >> 16)) : 0;
+        holder->packet.multiController.tailB = LE16(MC_TAIL_B);
 
         // Remember that we need to enqueue this holder since it's new
         enqueueHolder = true;
     }
 
-        holder->packet.multiController.activeGamepadMask = LE16(activeGamepadMask);
-        holder->packet.multiController.leftTrigger = leftTrigger;
-        holder->packet.multiController.rightTrigger = rightTrigger;
-        holder->packet.multiController.leftStickX = LE16(leftStickX);
-        holder->packet.multiController.leftStickY = LE16(leftStickY);
-        holder->packet.multiController.rightStickX = LE16(rightStickX);
-        holder->packet.multiController.rightStickY = LE16(rightStickY);
+    holder->packet.multiController.activeGamepadMask = LE16(activeGamepadMask);
+    holder->packet.multiController.leftTrigger = leftTrigger;
+    holder->packet.multiController.rightTrigger = rightTrigger;
+    holder->packet.multiController.leftStickX = LE16(leftStickX);
+    holder->packet.multiController.leftStickY = LE16(leftStickY);
+    holder->packet.multiController.rightStickX = LE16(rightStickX);
+    holder->packet.multiController.rightStickY = LE16(rightStickY);
 
     // The holder is enqueued while the batched input mutex is still held. Unlocking
     // first let a second producer for the same controller (the main thread and a USB
@@ -1153,7 +1153,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
             holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
             holder->packet.scroll.header.size = BE32(sizeof(NV_SCROLL_PACKET) - sizeof(uint32_t));
-                holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
+            holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
             holder->packet.scroll.scrollAmt1 = BE16(scrollAmount);
             holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
             holder->packet.scroll.zero3 = 0;
@@ -1181,7 +1181,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
         holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
         holder->packet.scroll.header.size = BE32(sizeof(NV_SCROLL_PACKET) - sizeof(uint32_t));
-            holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
+        holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
         holder->packet.scroll.scrollAmt1 = BE16(scrollAmount);
         holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
         holder->packet.scroll.zero3 = 0;

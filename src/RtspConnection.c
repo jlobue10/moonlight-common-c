@@ -237,9 +237,9 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
 
     if (parseRtspMessage(response, decryptedMessage, decryptedMessageLen) == RTSP_ERROR_SUCCESS) {
         if (response->type == TYPE_RESPONSE) {
-        success = true;
-    }
-    else {
+            success = true;
+        }
+        else {
             Limelog("Rejecting non-response RTSP message\n");
             freeMessage(response);
             success = false;
@@ -414,7 +414,7 @@ static bool transactRtspMessage(PRTSP_MESSAGE request, PRTSP_MESSAGE response, i
         return false;
     }
 
-        return transactRtspMessageTcp(request, response, error);
+    return transactRtspMessageTcp(request, response, error);
 }
 
 // Send RTSP OPTIONS request
@@ -473,9 +473,9 @@ static bool setupStream(PRTSP_MESSAGE response, char* target, int* error) {
             }
         }
 
-            // It looks like GFE doesn't care what we say our port is but
-            // we need to give it some port to successfully complete the
-            // handshake process.
+        // It looks like GFE doesn't care what we say our port is but
+        // we need to give it some port to successfully complete the
+        // handshake process.
         if (addOption(&request, "Transport", "unicast;X-GS-ClientPort=50000-50001") &&
             addOption(&request, "If-Modified-Since",
                 "Thu, 01 Jan 1970 00:00:00 GMT")) {
@@ -706,9 +706,9 @@ static int parseOpusConfigurations(PRTSP_MESSAGE response) {
         }
         else {
             Limelog("No surround parameters found for channel count: %d\n", channelCount);
-                return -4;
-            }
+            return -4;
         }
+    }
 
     return 0;
 }
