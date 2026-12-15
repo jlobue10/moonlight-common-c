@@ -3,9 +3,63 @@
 #ifdef USE_PSA_CRYPTO
 #include <psa/crypto.h>
 #include <stdlib.h>
+
+#define PSA_INIT_NOT_STARTED 0
+#define PSA_INIT_IN_PROGRESS 1
+#define PSA_INIT_COMPLETED   2
+
+static atomic_int psaInitState = PSA_INIT_NOT_STARTED;
+
+static bool ensurePsaCryptoInit(void) {
+    if (atomic_load_explicit(&psaInitState, memory_order_acquire) == PSA_INIT_COMPLETED) {
+        return true;
+    }
+
+    for (;;) {
+        int expected = PSA_INIT_NOT_STARTED;
+        if (atomic_compare_exchange_strong_explicit(&psaInitState, &expected,
+                PSA_INIT_IN_PROGRESS, memory_order_acq_rel, memory_order_acquire)) {
+            if (psa_crypto_init() == PSA_SUCCESS) {
+                atomic_store_explicit(&psaInitState, PSA_INIT_COMPLETED, memory_order_release);
+                return true;
+            }
+            else {
+                atomic_store_explicit(&psaInitState, PSA_INIT_NOT_STARTED, memory_order_release);
+                return false;
+            }
+        }
+        else if (expected == PSA_INIT_COMPLETED) {
+            return true;
+        }
+        else {
+            PltSleepMs(1);
+        }
+    }
+}
 #else
+#include <limits.h>
+#include <time.h>
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/buffer.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
+#if (OPENSSL_VERSION_NUMBER >= 0x10100000L) && !defined(OPENSSL_NO_EC)
+#include <openssl/ec.h>
+#endif
+#include <openssl/objects.h>
+#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/core_names.h>
+#include <openssl/encoder.h>
+#include <openssl/params.h>
+#endif
+#include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #endif
 
 static int addPkcs7PaddingInPlace(unsigned char* plaintext, int plaintextLen) {
@@ -50,7 +104,7 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         LC_ASSERT(tagLength > 0);
 
         if (!ctx->initialized) {
-            if (psa_crypto_init() != PSA_SUCCESS) {
+            if (!ensurePsaCryptoInit()) {
                 return false;
             }
 
@@ -108,7 +162,7 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         LC_ASSERT(tagLength == 0);
 
         if (!ctx->initialized) {
-            if (psa_crypto_init() != PSA_SUCCESS) {
+            if (!ensurePsaCryptoInit()) {
                 return false;
             }
 
@@ -162,6 +216,7 @@ bool PltEncryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
             size_t finishLength = 0;
 
             if (psa_cipher_finish(&ctx->cipherOp, outputData + outLen, ROUND_TO_PKCS7_PADDED_LEN(inputDataLength) - outLen, &finishLength) != PSA_SUCCESS) {
+                psa_cipher_abort(&ctx->cipherOp);
                 ctx->cipherOpActive = false;
                 return false;
             }
@@ -395,7 +450,7 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         LC_ASSERT(tagLength > 0);
 
         if (!ctx->initialized) {
-            if (psa_crypto_init() != PSA_SUCCESS) {
+            if (!ensurePsaCryptoInit()) {
                 return false;
             }
 
@@ -450,7 +505,7 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
         LC_ASSERT(tagLength == 0);
 
         if (!ctx->initialized) {
-            if (psa_crypto_init() != PSA_SUCCESS) {
+            if (!ensurePsaCryptoInit()) {
                 return false;
             }
 
@@ -499,6 +554,7 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
             size_t finishLength = 0;
 
             if (psa_cipher_finish(&ctx->cipherOp, outputData + outLen, outBufferSize - outLen, &finishLength) != PSA_SUCCESS) {
+                psa_cipher_abort(&ctx->cipherOp);
                 ctx->cipherOpActive = false;
                 return false;
             }
@@ -648,19 +704,882 @@ void PltDestroyCryptoContext(PPLT_CRYPTO_CONTEXT ctx) {
     free(ctx);
 }
 
-void PltGenerateRandomData(unsigned char* data, int length) {
+bool PltGenerateRandomData(unsigned char* data, int length) {
+    if (length == 0) {
+        return true;
+    }
+    if (data == NULL || length < 0) {
+        return false;
+    }
+
 #ifdef USE_PSA_CRYPTO
-    if (psa_crypto_init() != PSA_SUCCESS) {
+    if (!ensurePsaCryptoInit()) {
         Limelog("Initializing PSA crypto failed!\n");
         LC_ASSERT(false);
-        return;
+        return false;
     }
 
     if (psa_generate_random(data, length) != PSA_SUCCESS) {
         Limelog("Generating random data failed!\n");
         LC_ASSERT(false);
+        return false;
     }
 #else
-    RAND_bytes(data, length);
+    if (RAND_bytes(data, length) != 1) {
+        Limelog("Generating random data failed!\n");
+        LC_ASSERT(false);
+        return false;
+    }
+#endif
+
+    return true;
+}
+
+void PltSecureZero(void* ptr, size_t len) {
+    if (ptr == NULL || len == 0) {
+        return;
+    }
+
+#ifdef USE_PSA_CRYPTO
+    volatile unsigned char* p = (volatile unsigned char*)ptr;
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+#else
+    OPENSSL_cleanse(ptr, len);
 #endif
 }
+
+#ifdef USE_PSA_CRYPTO
+
+bool PltHashData(int algorithm, const unsigned char* inputData, size_t inputDataLength,
+                 unsigned char* outputHash, size_t* outputHashLength) {
+    (void)algorithm;
+    (void)inputData;
+    (void)inputDataLength;
+    (void)outputHash;
+    (void)outputHashLength;
+    return false;
+}
+
+bool PltEncryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    (void)key;
+    (void)keyLength;
+    (void)inputData;
+    (void)inputDataLength;
+    (void)outputData;
+    (void)outputDataLength;
+    return false;
+}
+
+bool PltDecryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    (void)key;
+    (void)keyLength;
+    (void)inputData;
+    (void)inputDataLength;
+    (void)outputData;
+    (void)outputDataLength;
+    return false;
+}
+
+PPLT_CERT PltParsePemCertificate(const char* certPem, size_t certPemLength) {
+    (void)certPem;
+    (void)certPemLength;
+    return NULL;
+}
+
+void PltFreeCertificate(PPLT_CERT cert) {
+    (void)cert;
+}
+
+bool PltGetCertSignature(PPLT_CERT cert, unsigned char** signature, size_t* signatureLength) {
+    (void)cert;
+    (void)signature;
+    (void)signatureLength;
+    return false;
+}
+
+PPLT_PRIVATE_KEY PltParsePemPrivateKey(const char* keyPem, size_t keyPemLength) {
+    (void)keyPem;
+    (void)keyPemLength;
+    return NULL;
+}
+
+void PltFreePrivateKey(PPLT_PRIVATE_KEY key) {
+    (void)key;
+}
+
+bool PltSignData(PPLT_PRIVATE_KEY key,
+                 const unsigned char* data, size_t dataLength,
+                 unsigned char** signature, size_t* signatureLength) {
+    (void)key;
+    (void)data;
+    (void)dataLength;
+    (void)signature;
+    (void)signatureLength;
+    return false;
+}
+
+bool PltVerifySignature(PPLT_CERT cert,
+                        const unsigned char* data, size_t dataLength,
+                        const unsigned char* signature, size_t signatureLength) {
+    (void)cert;
+    (void)data;
+    (void)dataLength;
+    (void)signature;
+    (void)signatureLength;
+    return false;
+}
+
+PPLT_PRIVATE_KEY PltGenerateRsaPrivateKey(int bits) {
+    (void)bits;
+    return NULL;
+}
+
+PPLT_PRIVATE_KEY PltGenerateEcPrivateKey(const char* curve) {
+    (void)curve;
+    return NULL;
+}
+
+PPLT_PRIVATE_KEY PltGenerateCustomPrivateKey(const char* algorithm) {
+    (void)algorithm;
+    return NULL;
+}
+
+bool PltGenerateSelfSignedCertAndKeyPem(PPLT_PRIVATE_KEY key,
+                                        const char* commonName,
+                                        uint32_t validityDays,
+                                        char** certPem,
+                                        char** keyPem) {
+    (void)key;
+    (void)commonName;
+    (void)validityDays;
+    (void)certPem;
+    (void)keyPem;
+    return false;
+}
+
+#else /* OpenSSL */
+
+struct _PLT_CERT {
+    X509* x509;
+};
+
+struct _PLT_PRIVATE_KEY {
+    EVP_PKEY* pkey;
+};
+
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
+#define EVP_MD_CTX_new() EVP_MD_CTX_create()
+#define EVP_MD_CTX_free(ctx) EVP_MD_CTX_destroy((ctx))
+#define X509_getm_notBefore(x) X509_get_notBefore((x))
+#define X509_getm_notAfter(x) X509_get_notAfter((x))
+#define ASN1_STRING_get0_data(x) ASN1_STRING_data((ASN1_STRING*)(x))
+
+static inline void X509_get0_signature(const ASN1_BIT_STRING** psig, const X509_ALGOR** palg, const X509* x) {
+    if (psig != NULL) {
+        *psig = x->signature;
+    }
+    if (palg != NULL) {
+        *palg = x->sig_alg;
+    }
+}
+#endif
+
+#if (OPENSSL_VERSION_NUMBER < 0x10101000L)
+#define EVP_DigestVerify(ctx, sigret, siglen, tbs, tbslen) \
+    (EVP_DigestVerifyUpdate((ctx), (tbs), (tbslen)) > 0 ? \
+     EVP_DigestVerifyFinal((ctx), (unsigned char*)(sigret), (siglen)) : -1)
+#define EVP_DigestSign(ctx, sigret, siglen, tbs, tbslen) \
+    (((sigret) == NULL || EVP_DigestSignUpdate((ctx), (tbs), (tbslen)) > 0) ? \
+     EVP_DigestSignFinal((ctx), (sigret), (siglen)) : 0)
+#endif
+
+#if (OPENSSL_VERSION_NUMBER < 0x30000000L)
+#define EVP_MD_get_size(md) EVP_MD_size((md))
+#define EVP_PKEY_get_bits(pkey) EVP_PKEY_bits((pkey))
+
+static inline EVP_PKEY* EVP_RSA_gen(int bits) {
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY* pk = NULL;
+
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    if (EVP_PKEY_keygen_init(ctx) <= 0 ||
+        EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits) <= 0 ||
+        EVP_PKEY_keygen(ctx, &pk) <= 0) {
+        EVP_PKEY_free(pk);
+        pk = NULL;
+    }
+
+    EVP_PKEY_CTX_free(ctx);
+    return pk;
+}
+
+#if (OPENSSL_VERSION_NUMBER >= 0x10100000L) && !defined(OPENSSL_NO_EC)
+static inline EVP_PKEY* EVP_EC_gen(const char* curve) {
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, NULL);
+    EVP_PKEY* pk = NULL;
+
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    if (EVP_PKEY_keygen_init(ctx) <= 0 ||
+        EVP_PKEY_CTX_ctrl_str(ctx, "ec_paramgen_curve", curve) <= 0 ||
+        EVP_PKEY_CTX_set_ec_param_enc(ctx, OPENSSL_EC_NAMED_CURVE) <= 0 ||
+        EVP_PKEY_keygen(ctx, &pk) <= 0) {
+        EVP_PKEY_free(pk);
+        pk = NULL;
+    }
+
+    EVP_PKEY_CTX_free(ctx);
+    return pk;
+}
+#endif
+#endif
+
+#if (OPENSSL_VERSION_NUMBER < 0x40100000L)
+#define ASN1_STRING_get_length(x) ASN1_STRING_length((x))
+#endif
+
+static BIO* createBioFromBuffer(const char* data, size_t len) {
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
+    return BIO_new_mem_buf((void*)data, (int)len);
+#else
+    return BIO_new_mem_buf(data, (int)len);
+#endif
+}
+
+static const EVP_MD* getDigestForKey(EVP_PKEY* pkey) {
+    const EVP_MD* md = NULL;
+    int ret = 0;
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    char defaultMdName[64] = { 0 };
+    ret = EVP_PKEY_get_default_digest_name(pkey, defaultMdName, sizeof(defaultMdName));
+    if (ret == 2 && strcmp(defaultMdName, "UNDEF") == 0) {
+        return NULL;
+    }
+    if (ret > 0) {
+        md = EVP_get_digestbyname(defaultMdName);
+    }
+#else
+    int mdNid = NID_undef;
+    ret = EVP_PKEY_get_default_digest_nid(pkey, &mdNid);
+    if (ret == 2 && mdNid == NID_undef) {
+        return NULL;
+    }
+    if (ret > 0 && mdNid != NID_undef) {
+        md = EVP_get_digestbynid(mdNid);
+    }
+#endif
+
+    // Honor mandatory default digests
+    if (ret == 2 && md != NULL) {
+        return md;
+    }
+
+    // Match ECDSA digest strength to curve size (OpenSSL defaults all EC curves to SHA-256)
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    if (EVP_PKEY_is_a(pkey, "EC")) {
+#else
+    if (EVP_PKEY_base_id(pkey) == EVP_PKEY_EC) {
+#endif
+        int bits = EVP_PKEY_get_bits(pkey);
+        if (bits > 384) {
+            return EVP_sha512();
+        }
+        else if (bits > 256) {
+            return EVP_sha384();
+        }
+        else {
+            return EVP_sha256();
+        }
+    }
+
+    // Enforce >= 256-bit digest (OpenSSL 1.0.x defaults RSA to SHA-1)
+    if (md != NULL && EVP_MD_get_size(md) >= 32) {
+        return md;
+    }
+
+    return EVP_sha256();
+}
+
+bool PltHashData(int algorithm, const unsigned char* inputData, size_t inputDataLength,
+                 unsigned char* outputHash, size_t* outputHashLength) {
+    const EVP_MD* md;
+    unsigned int outLen = 0;
+
+    LC_ASSERT(inputData != NULL || inputDataLength == 0);
+    LC_ASSERT(outputHash != NULL);
+    LC_ASSERT(outputHashLength != NULL);
+
+    switch (algorithm) {
+    case HASH_ALGORITHM_SHA256:
+        md = EVP_sha256();
+        break;
+    default:
+        LC_ASSERT(false);
+        return false;
+    }
+
+    if (EVP_Digest(inputData, inputDataLength, outputHash, &outLen, md, NULL) != 1) {
+        return false;
+    }
+
+    *outputHashLength = (size_t)outLen;
+    return true;
+}
+
+static bool aesEcbCrypt(bool encrypt, const unsigned char* key, int keyLength,
+                        const unsigned char* inputData, size_t inputDataLength,
+                        unsigned char* outputData, size_t* outputDataLength) {
+    EVP_CIPHER_CTX* cipher;
+    int outLen = 0;
+    int finalLen = 0;
+    int ok;
+
+    LC_ASSERT(key != NULL);
+    LC_ASSERT(keyLength == 16);
+    LC_ASSERT(inputData != NULL);
+    LC_ASSERT(inputDataLength > 0 && (inputDataLength % 16) == 0);
+    LC_ASSERT(inputDataLength <= (size_t)INT_MAX);
+    LC_ASSERT(outputData != NULL);
+    LC_ASSERT(outputDataLength != NULL);
+    (void)keyLength;
+
+    if (inputDataLength == 0 || (inputDataLength % 16) != 0 || inputDataLength > (size_t)INT_MAX) {
+        return false;
+    }
+
+    cipher = EVP_CIPHER_CTX_new();
+    if (cipher == NULL) {
+        return false;
+    }
+
+    ok = encrypt ? EVP_EncryptInit_ex(cipher, EVP_aes_128_ecb(), NULL, key, NULL)
+                 : EVP_DecryptInit_ex(cipher, EVP_aes_128_ecb(), NULL, key, NULL);
+    if (ok != 1) {
+        EVP_CIPHER_CTX_free(cipher);
+        return false;
+    }
+
+    EVP_CIPHER_CTX_set_padding(cipher, 0);
+
+    ok = encrypt ? EVP_EncryptUpdate(cipher, outputData, &outLen, inputData, (int)inputDataLength)
+                 : EVP_DecryptUpdate(cipher, outputData, &outLen, inputData, (int)inputDataLength);
+    if (ok != 1) {
+        EVP_CIPHER_CTX_free(cipher);
+        return false;
+    }
+
+    ok = encrypt ? EVP_EncryptFinal_ex(cipher, outputData + outLen, &finalLen)
+                 : EVP_DecryptFinal_ex(cipher, outputData + outLen, &finalLen);
+    EVP_CIPHER_CTX_free(cipher);
+    if (ok != 1 || outLen + finalLen != (int)inputDataLength) {
+        return false;
+    }
+
+    *outputDataLength = (size_t)(outLen + finalLen);
+    return true;
+}
+
+bool PltEncryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    return aesEcbCrypt(true, key, keyLength, inputData, inputDataLength, outputData, outputDataLength);
+}
+
+bool PltDecryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength) {
+    return aesEcbCrypt(false, key, keyLength, inputData, inputDataLength, outputData, outputDataLength);
+}
+
+PPLT_CERT PltParsePemCertificate(const char* certPem, size_t certPemLength) {
+    BIO* bio;
+    X509* x509;
+    PPLT_CERT cert;
+
+    LC_ASSERT(certPem != NULL);
+    LC_ASSERT(certPemLength > 0);
+    LC_ASSERT(certPemLength <= (size_t)INT_MAX);
+
+    if (certPem == NULL || certPemLength == 0 || certPemLength > (size_t)INT_MAX) {
+        return NULL;
+    }
+
+    bio = createBioFromBuffer(certPem, certPemLength);
+    if (bio == NULL) {
+        return NULL;
+    }
+
+    x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    BIO_free_all(bio);
+    if (x509 == NULL) {
+        return NULL;
+    }
+
+    cert = malloc(sizeof(*cert));
+    if (cert == NULL) {
+        X509_free(x509);
+        return NULL;
+    }
+
+    cert->x509 = x509;
+    return cert;
+}
+
+void PltFreeCertificate(PPLT_CERT cert) {
+    if (cert == NULL) {
+        return;
+    }
+
+    X509_free(cert->x509);
+    free(cert);
+}
+
+bool PltGetCertSignature(PPLT_CERT cert, unsigned char** signature, size_t* signatureLength) {
+    const ASN1_BIT_STRING* asnSignature = NULL;
+    int len;
+    unsigned char* copy;
+
+    LC_ASSERT(cert != NULL);
+    LC_ASSERT(signature != NULL);
+    LC_ASSERT(signatureLength != NULL);
+
+    X509_get0_signature(&asnSignature, NULL, cert->x509);
+    if (asnSignature == NULL) {
+        return false;
+    }
+
+    len = ASN1_STRING_get_length(asnSignature);
+    if (len <= 0) {
+        return false;
+    }
+
+    copy = malloc((size_t)len);
+    if (copy == NULL) {
+        return false;
+    }
+
+    memcpy(copy, ASN1_STRING_get0_data(asnSignature), (size_t)len);
+    *signature = copy;
+    *signatureLength = (size_t)len;
+    return true;
+}
+
+static PPLT_PRIVATE_KEY wrapEvpPrivateKey(EVP_PKEY* pkey) {
+    PPLT_PRIVATE_KEY key;
+
+    if (pkey == NULL) {
+        return NULL;
+    }
+
+    key = malloc(sizeof(*key));
+    if (key == NULL) {
+        EVP_PKEY_free(pkey);
+        return NULL;
+    }
+
+    key->pkey = pkey;
+    return key;
+}
+
+PPLT_PRIVATE_KEY PltParsePemPrivateKey(const char* keyPem, size_t keyPemLength) {
+    BIO* bio;
+    EVP_PKEY* pkey;
+
+    LC_ASSERT(keyPem != NULL);
+    LC_ASSERT(keyPemLength > 0);
+    LC_ASSERT(keyPemLength <= (size_t)INT_MAX);
+
+    if (keyPem == NULL || keyPemLength == 0 || keyPemLength > (size_t)INT_MAX) {
+        return NULL;
+    }
+
+    bio = createBioFromBuffer(keyPem, keyPemLength);
+    if (bio == NULL) {
+        return NULL;
+    }
+
+    pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free_all(bio);
+    return wrapEvpPrivateKey(pkey);
+}
+
+void PltFreePrivateKey(PPLT_PRIVATE_KEY key) {
+    if (key == NULL) {
+        return;
+    }
+
+    EVP_PKEY_free(key->pkey);
+    free(key);
+}
+
+PPLT_PRIVATE_KEY PltGenerateRsaPrivateKey(int bits) {
+    if (bits <= 0) {
+        return NULL;
+    }
+
+    return wrapEvpPrivateKey(EVP_RSA_gen(bits));
+}
+
+PPLT_PRIVATE_KEY PltGenerateEcPrivateKey(const char* curve) {
+    if (curve == NULL || curve[0] == '\0') {
+        return NULL;
+    }
+
+#if (OPENSSL_VERSION_NUMBER >= 0x10100000L) && !defined(OPENSSL_NO_EC)
+    return wrapEvpPrivateKey(EVP_EC_gen(curve));
+#else
+    Limelog("Custom client key algorithm EC requires OpenSSL 1.1+\n");
+    return NULL;
+#endif
+}
+
+PPLT_PRIVATE_KEY PltGenerateCustomPrivateKey(const char* algorithm) {
+    if (algorithm == NULL || algorithm[0] == '\0') {
+        return NULL;
+    }
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L)
+    // "RSA" and "EC" require extra variadic arguments in EVP_PKEY_Q_keygen()
+    if (OPENSSL_strcasecmp(algorithm, "RSA") == 0 ||
+        OPENSSL_strcasecmp(algorithm, "EC") == 0) {
+        return NULL;
+    }
+
+    return wrapEvpPrivateKey(EVP_PKEY_Q_keygen(NULL, NULL, algorithm));
+#else
+    Limelog("Custom client key algorithm %s requires OpenSSL 3.0+\n", algorithm);
+    return NULL;
+#endif
+}
+
+static char* copyBioToString(BIO* bio) {
+    BUF_MEM* mem = NULL;
+    char* str;
+
+    if (BIO_get_mem_ptr(bio, &mem) <= 0 || mem == NULL || mem->length == 0 || mem->length >= SIZE_MAX) {
+        return NULL;
+    }
+
+    str = malloc(mem->length + 1);
+    if (str == NULL) {
+        return NULL;
+    }
+
+    memcpy(str, mem->data, mem->length);
+    str[mem->length] = '\0';
+    return str;
+}
+
+#define CERT_SERIAL_BYTES 20
+#define CERT_NOT_BEFORE_BACKDATE_DAYS 2
+
+static bool setRandomCertSerial(X509* cert) {
+    unsigned char serialBytes[CERT_SERIAL_BYTES];
+    BIGNUM* bn;
+    bool ok;
+
+    if (!PltGenerateRandomData(serialBytes, sizeof(serialBytes))) {
+        return false;
+    }
+
+    // RFC 5280 4.1.2.2: serial number must be positive
+    serialBytes[0] = (unsigned char)((serialBytes[0] & 0x7F) | 0x40);
+
+    bn = BN_bin2bn(serialBytes, sizeof(serialBytes), NULL);
+    if (bn == NULL) {
+        return false;
+    }
+
+    ok = (BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(cert)) != NULL);
+    BN_free(bn);
+    return ok;
+}
+
+static bool addCertExtension(X509* cert, X509V3_CTX* ctx, int nid, const char* value) {
+    X509_EXTENSION* ext;
+    int added;
+
+#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
+    ext = X509V3_EXT_nconf_nid(NULL, ctx, nid, (char*)value);
+#else
+    ext = X509V3_EXT_nconf_nid(NULL, ctx, nid, value);
+#endif
+    if (ext == NULL) {
+        return false;
+    }
+
+    added = X509_add_ext(cert, ext, -1);
+    X509_EXTENSION_free(ext);
+    return added == 1;
+}
+
+static bool writePrivateKeyPem(BIO* biokey, EVP_PKEY* pkey) {
+#if defined(OSSL_PKEY_PARAM_OUTPUT_FORMATS)
+    OSSL_ENCODER_CTX* ectx = OSSL_ENCODER_CTX_new_for_pkey(
+        pkey, EVP_PKEY_KEYPAIR, "PEM", "PrivateKeyInfo", NULL);
+    if (ectx != NULL) {
+        OSSL_PARAM params[] = {
+            OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_OUTPUT_FORMATS, "seed-only", 0),
+            OSSL_PARAM_construct_end()
+        };
+
+        if (OSSL_ENCODER_CTX_set_params(ectx, params) == 1) {
+            bool ok = OSSL_ENCODER_to_bio(ectx, biokey) == 1;
+            OSSL_ENCODER_CTX_free(ectx);
+            return ok;
+        }
+
+        OSSL_ENCODER_CTX_free(ectx);
+    }
+#endif
+
+    return PEM_write_bio_PrivateKey(biokey, pkey, NULL, NULL, 0, NULL, NULL) == 1;
+}
+
+bool PltGenerateSelfSignedCertAndKeyPem(PPLT_PRIVATE_KEY key,
+                                        const char* commonName,
+                                        uint32_t validityDays,
+                                        char** certPem,
+                                        char** keyPem) {
+    X509* cert = NULL;
+    X509_NAME* name = NULL;
+    X509V3_CTX extCtx;
+    BIO* biokey = NULL;
+    BIO* biocert = NULL;
+    char* outCertPem = NULL;
+    char* outKeyPem = NULL;
+    time_t now;
+    bool success = false;
+
+    LC_ASSERT(key != NULL);
+    LC_ASSERT(commonName != NULL && commonName[0] != '\0');
+    LC_ASSERT(validityDays > 0 && validityDays <= (uint32_t)(INT_MAX - CERT_NOT_BEFORE_BACKDATE_DAYS));
+    LC_ASSERT(certPem != NULL);
+    LC_ASSERT(keyPem != NULL);
+
+    *certPem = NULL;
+    *keyPem = NULL;
+
+    now = time(NULL);
+    if (now == (time_t)-1) {
+        return false;
+    }
+
+    cert = X509_new();
+    if (cert == NULL) {
+        goto cleanup;
+    }
+
+    if (X509_set_version(cert, 2) != 1 ||
+        !setRandomCertSerial(cert) ||
+        ASN1_TIME_adj(X509_getm_notBefore(cert), now, -CERT_NOT_BEFORE_BACKDATE_DAYS, 0) == NULL ||
+        ASN1_TIME_adj(X509_getm_notAfter(cert), now, (int)validityDays, 0) == NULL ||
+        X509_set_pubkey(cert, key->pkey) != 1) {
+        goto cleanup;
+    }
+
+    name = X509_NAME_new();
+    if (name == NULL) {
+        goto cleanup;
+    }
+
+    if (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8,
+                                   (const unsigned char*)commonName, -1, -1, 0) != 1 ||
+        X509_set_subject_name(cert, name) != 1 ||
+        X509_set_issuer_name(cert, name) != 1) {
+        goto cleanup;
+    }
+
+    X509V3_set_ctx(&extCtx, cert, cert, NULL, NULL, 0);
+    X509V3_set_nconf(&extCtx, NULL);
+
+    if (!addCertExtension(cert, &extCtx, NID_basic_constraints, "critical,CA:FALSE") ||
+        !addCertExtension(cert, &extCtx, NID_key_usage, "critical,digitalSignature") ||
+        !addCertExtension(cert, &extCtx, NID_ext_key_usage, "clientAuth") ||
+        !addCertExtension(cert, &extCtx, NID_subject_key_identifier, "hash") ||
+        !addCertExtension(cert, &extCtx, NID_authority_key_identifier, "keyid:always")) {
+        goto cleanup;
+    }
+
+    if (X509_sign(cert, key->pkey, getDigestForKey(key->pkey)) <= 0) {
+        goto cleanup;
+    }
+
+    biokey = BIO_new(BIO_s_mem());
+    biocert = BIO_new(BIO_s_mem());
+    if (biokey == NULL || biocert == NULL) {
+        goto cleanup;
+    }
+
+    if (!writePrivateKeyPem(biokey, key->pkey) ||
+        PEM_write_bio_X509(biocert, cert) != 1) {
+        goto cleanup;
+    }
+
+    outKeyPem = copyBioToString(biokey);
+    outCertPem = copyBioToString(biocert);
+    if (outKeyPem == NULL || outCertPem == NULL) {
+        goto cleanup;
+    }
+
+    *certPem = outCertPem;
+    *keyPem = outKeyPem;
+    outCertPem = NULL;
+    outKeyPem = NULL;
+    success = true;
+
+cleanup:
+    if (biokey != NULL) {
+        BUF_MEM* keyMem = NULL;
+        if (BIO_get_mem_ptr(biokey, &keyMem) > 0 && keyMem != NULL &&
+            keyMem->data != NULL && keyMem->length > 0) {
+            PltSecureZero(keyMem->data, keyMem->length);
+        }
+        BIO_free(biokey);
+    }
+    BIO_free(biocert);
+    X509_NAME_free(name);
+    X509_free(cert);
+    free(outCertPem);
+    if (outKeyPem != NULL) {
+        PltSecureZero(outKeyPem, strlen(outKeyPem));
+        free(outKeyPem);
+    }
+    return success;
+}
+
+bool PltSignData(PPLT_PRIVATE_KEY key,
+                 const unsigned char* data, size_t dataLength,
+                 unsigned char** signature, size_t* signatureLength) {
+    EVP_MD_CTX* ctx;
+    size_t sigLen = 0;
+    unsigned char* sigBuf;
+
+    LC_ASSERT(key != NULL);
+    LC_ASSERT(data != NULL || dataLength == 0);
+    LC_ASSERT(signature != NULL);
+    LC_ASSERT(signatureLength != NULL);
+
+    ctx = EVP_MD_CTX_new();
+    if (ctx == NULL) {
+        return false;
+    }
+
+    if (EVP_DigestSignInit(ctx, NULL, getDigestForKey(key->pkey), NULL, key->pkey) <= 0) {
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    if (EVP_DigestSign(ctx, NULL, &sigLen, data, dataLength) <= 0 || sigLen == 0) {
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    sigBuf = malloc(sigLen);
+    if (sigBuf == NULL) {
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    if (EVP_DigestSign(ctx, sigBuf, &sigLen, data, dataLength) <= 0 || sigLen == 0) {
+        free(sigBuf);
+        EVP_MD_CTX_free(ctx);
+        return false;
+    }
+
+    EVP_MD_CTX_free(ctx);
+    *signature = sigBuf;
+    *signatureLength = sigLen;
+    return true;
+}
+
+static bool verifySignatureWithDigest(EVP_PKEY* pubKey,
+                                      const EVP_MD* md,
+                                      const unsigned char* data,
+                                      size_t dataLength,
+                                      const unsigned char* signature,
+                                      size_t signatureLength) {
+    EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
+    int result;
+
+    if (mdctx == NULL) {
+        return false;
+    }
+
+    result = EVP_DigestVerifyInit(mdctx, NULL, md, NULL, pubKey);
+    if (result > 0) {
+        result = EVP_DigestVerify(mdctx, signature, signatureLength, data, dataLength);
+    }
+
+    EVP_MD_CTX_free(mdctx);
+    return result > 0;
+}
+
+bool PltVerifySignature(PPLT_CERT cert,
+                        const unsigned char* data, size_t dataLength,
+                        const unsigned char* signature, size_t signatureLength) {
+    EVP_PKEY* pubKey;
+    const EVP_MD* defaultMd;
+    bool verified = false;
+
+    LC_ASSERT(cert != NULL);
+    LC_ASSERT(data != NULL || dataLength == 0);
+    LC_ASSERT(signature != NULL);
+
+    if (signatureLength == 0) {
+        return false;
+    }
+
+    pubKey = X509_get_pubkey(cert->x509);
+    if (pubKey == NULL) {
+        return false;
+    }
+
+    defaultMd = getDigestForKey(pubKey);
+    if (defaultMd == NULL) {
+        verified = verifySignatureWithDigest(pubKey, NULL, data, dataLength, signature, signatureLength);
+    }
+    else {
+        const EVP_MD* candidates[4];
+        size_t candidateCount = 0;
+        const EVP_MD* fallbackMds[3] = { EVP_sha256(), EVP_sha384(), EVP_sha512() };
+
+        candidates[candidateCount++] = defaultMd;
+        for (size_t i = 0; i < 3; i++) {
+            bool alreadyPresent = false;
+            for (size_t j = 0; j < candidateCount; j++) {
+                if (candidates[j] == fallbackMds[i]) {
+                    alreadyPresent = true;
+                    break;
+                }
+            }
+            if (!alreadyPresent) {
+                candidates[candidateCount++] = fallbackMds[i];
+            }
+        }
+
+        for (size_t i = 0; i < candidateCount; i++) {
+            if (verifySignatureWithDigest(pubKey, candidates[i], data, dataLength, signature, signatureLength)) {
+                verified = true;
+                break;
+            }
+        }
+    }
+
+    EVP_PKEY_free(pubKey);
+    return verified;
+}
+
+#endif

@@ -60,9 +60,22 @@ static inline int conventionalBitrateAfterPyroWave(int clientFormats, int negoti
     return fallbackBitrate;
 }
 
+// The server's PyroWave profile bits, moved to the reserved SCM_PYROWAVE* positions
+// wherever it advertised them. Hosts released before upstream reserved those bits use
+// SCM_PYROWAVE*_LEGACY (two of which are SCM_MPEG2/SCM_H263P upstream); *legacyWire is
+// then set, and the host expects PYROWAVE_BITSTREAM_FORMAT_LEGACY in the ANNOUNCE. The
+// legacy bits count as PyroWave only together with hasCompatiblePyroWaveSdp().
+static inline int pyroWaveServerModes(int serverModes, int* legacyWire) {
+    if (legacyWire != NULL) *legacyWire = 0;
+    if (serverModes & SCM_MASK_PYROWAVE) return serverModes & SCM_MASK_PYROWAVE;
+    if (legacyWire != NULL) *legacyWire = (serverModes & SCM_MASK_PYROWAVE_LEGACY) != 0;
+    return (serverModes & SCM_MASK_PYROWAVE_LEGACY) << 4;
+}
+
 // Zero means there is no mutually supported PyroWave profile. Keep the server's
 // base capability requirement, but never infer support for an unoffered profile.
 static inline int selectPyroWaveFormat(int clientFormats, int serverModes) {
+    serverModes = pyroWaveServerModes(serverModes, NULL);
     if (!(serverModes & SCM_PYROWAVE)) return 0;
     if ((clientFormats & VIDEO_FORMAT_PYROWAVE_HDR10_444) && (serverModes & SCM_PYROWAVE_HDR10_444))
         return VIDEO_FORMAT_PYROWAVE_HDR10_444;

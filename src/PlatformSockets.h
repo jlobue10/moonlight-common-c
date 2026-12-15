@@ -133,6 +133,8 @@ int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect,
 // Requires a nonblocking socket. Read queued data before waiting; zero means
 // the socket stayed empty through the requested wait, not a zero-byte packet.
 int recvUdpSocketWithTimeout(SOCKET s, char* buffer, int size, int timeoutMs);
+// Upstream dropped this with the pre-7.1.431 server paths (cd0f2f6); ControlStream.c still
+// carries the fork's copy of the legacy TCP control path, which is no longer reachable.
 void shutdownTcpSocket(SOCKET s);
 int setNonFatalRecvTimeoutMs(SOCKET s, int timeoutMs);
 void closeSocket(SOCKET s);

@@ -129,7 +129,6 @@ static bool describe(int scriptMode, int fallbackBitrate, int* format, int* erro
     StreamConfig.width = 1920;
     StreamConfig.height = 1080;
     memset(&AudioCallbacks, 0, sizeof(AudioCallbacks));
-    useEnet = false;
     encryptedRtspEnabled = false;
     mode = scriptMode; polls = recvs = closes = 0; clockMs = 1000; ConnectionInterrupted = false;
     maxPollTimeoutMs = 0; silentPolls = 0;
@@ -171,17 +170,6 @@ static int negotiateSdp(const char* sdp, const char* hostBitstreamId, int client
     response.payloadLength = (int)strlen(sdp);
     snprintf(hostPyroWaveBitstreamId, sizeof(hostPyroWaveBitstreamId), "%s", hostBitstreamId);
     return negotiateVideoFormat(&serverInfo, &response, versionFallback);
-}
-
-// Heap copy without the terminating NUL, as the ENet packet buffer is (ASan checks the bound).
-static bool carriesPayload(const char* text) {
-    size_t length = strlen(text);
-    char* exact = malloc(length);
-    bool result;
-    memcpy(exact, text, length);
-    result = enetReplyCarriesPayload(exact, (int)length);
-    free(exact);
-    return result;
 }
 
 int main(void) {
@@ -254,11 +242,6 @@ int main(void) {
               "a repeated request option keeps one node carrying the later content");
         freeMessage(&request);
     }
-
-    // C33-02: over ENet the payload packet is awaited only behind a 200 reply.
-    check(carriesPayload("RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"), "a 200 reply header is followed by a payload packet");
-    check(!carriesPayload("RTSP/1.0 400 Bad Request\r\nCSeq: 2\r\n\r\n"), "an error reply header is not waited on for a payload");
-    check(carriesPayload("garbage"), "a header that does not parse alone takes the old wait-then-parse path");
 
     printf("%d checks, %d failures" "\n", checks, failures);
     return failures != 0;

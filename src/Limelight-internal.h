@@ -14,7 +14,16 @@
 #include <enet/enet.h>
 #include <stdatomic.h>
 
+#define Limelog(s, ...) \
+    do { \
+        if (LogMessageCb) \
+            LogMessageCb(s, ##__VA_ARGS__); \
+        else \
+            printf(s, ##__VA_ARGS__); \
+    } while (0)
+
 // Common globals
+extern LiLogMessage LogMessageCb;
 extern char* RemoteAddrString;
 extern struct sockaddr_storage RemoteAddr;
 extern struct sockaddr_storage LocalAddr;
@@ -26,6 +35,8 @@ extern ConnListenerControllerSpeakerPcm ControllerSpeakerPcmCallback;
 extern DECODER_RENDERER_CALLBACKS VideoCallbacks;
 extern AUDIO_RENDERER_CALLBACKS AudioCallbacks;
 extern int NegotiatedVideoFormat;
+// x-nv-vqos[0].bitStreamFormat value the host expects for PyroWave; set with NegotiatedVideoFormat.
+extern int PyroWaveBitStreamFormat;
 extern atomic_bool ConnectionInterrupted;
 extern bool HighQualitySurroundSupported;
 extern bool HighQualitySurroundEnabled;
