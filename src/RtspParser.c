@@ -70,7 +70,12 @@ static int getMessageLength(PRTSP_MESSAGE msg) {
     // /r/n ending
     count += CRLF_LENGTH;
 
+    if (msg->payload != NULL) {
+        if (msg->payloadLength < 0) {
+            return -1;
+        }
     count += msg->payloadLength;
+    }
 
     return (int)count;
 }
@@ -469,6 +474,10 @@ char* serializeRtspMessage(PRTSP_MESSAGE msg, int* serializedLength) {
     POPTION_ITEM current = msg->options;
     char statusCodeStr[16];
 
+    if (size <= 0) {
+        return NULL;
+    }
+
     serializedMessage = malloc(size);
     if (serializedMessage == NULL) {
         return NULL;
@@ -520,7 +529,7 @@ char* serializeRtspMessage(PRTSP_MESSAGE msg, int* serializedLength) {
 
     // payload
     if (msg->payload != NULL) {
-        if (msg->payloadLength > size) {
+        if (msg->payloadLength < 0 || msg->payloadLength >= size) {
             goto fail;
         }
 

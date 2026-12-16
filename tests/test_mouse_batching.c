@@ -38,7 +38,7 @@ static int hookSend(unsigned char* data, int length, uint8_t channel, uint32_t f
     NV_INPUT_HEADER* header = (NV_INPUT_HEADER*)data;
     if (sends >= 32) return -1;
     sent[sends].magic = LE32(header->magic);
-    if (sent[sends].magic == MOUSE_MOVE_REL_MAGIC_GEN5) {
+    if (sent[sends].magic == MOUSE_MOVE_REL_MAGIC) {
         sent[sends].x = (short)BE16(((PNV_REL_MOUSE_MOVE_PACKET)data)->deltaX);
         sent[sends].y = (short)BE16(((PNV_REL_MOUSE_MOVE_PACKET)data)->deltaY);
     } else if (sent[sends].magic == MOUSE_MOVE_ABS_MAGIC) {
@@ -75,8 +75,8 @@ int main(void) {
     LiSendMouseButtonEvent(BUTTON_ACTION_RELEASE, BUTTON_LEFT);
     drain();
     check(sends == 4 && sent[0].x == 10 && sent[0].y == 20 &&
-          sent[1].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 && sent[2].x == 30 &&
-          sent[2].y == 40 && sent[3].magic == MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5,
+          sent[1].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC && sent[2].x == 30 &&
+          sent[2].y == 40 && sent[3].magic == MOUSE_BUTTON_UP_EVENT_MAGIC,
           "relative drag retains movement on each side of press and release");
 
     LiSendMousePositionEvent(10, 20, 1920, 1080);
@@ -84,7 +84,7 @@ int main(void) {
     LiSendMousePositionEvent(300, 400, 1920, 1080);
     drain();
     check(sends == 3 && sent[0].x == 10 && sent[0].y == 20 &&
-          sent[1].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 && sent[2].x == 300,
+          sent[1].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC && sent[2].x == 300,
           "absolute click stays at its original position before subsequent movement");
 
     LiSendMouseMoveEvent(10, 20);
@@ -98,7 +98,7 @@ int main(void) {
     LiSendHighResScrollEvent(120);
     LiSendMousePositionEvent(300, 400, 1920, 1080);
     drain();
-    check(sends == 3 && sent[0].x == 10 && sent[1].magic == SCROLL_MAGIC_GEN5 && sent[2].x == 300,
+    check(sends == 3 && sent[0].x == 10 && sent[1].magic == SCROLL_MAGIC && sent[2].x == 300,
           "scroll stays at its original mouse position");
 
     LiSendMouseMoveEvent(10, 20);
@@ -127,7 +127,7 @@ int main(void) {
     LiSendMouseMoveEvent(5, 7);
     injectDuringSend = true;
     drain();
-    check(sends == 3 && sent[0].x == 5 && sent[1].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 && sent[2].x == 17,
+    check(sends == 3 && sent[0].x == 5 && sent[1].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC && sent[2].x == 17,
           "input arriving during network I/O cannot extend the latched mouse batch");
 
     LiSendMouseMoveEvent(5, 7);
@@ -142,7 +142,7 @@ int main(void) {
     LiSendMouseMoveEvent(5, 0);
     LiSendMouseMoveEvent(-5, 0);
     drain();
-    check(sends == 1 && sent[0].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5 && flushes >= 1,
+    check(sends == 1 && sent[0].magic == MOUSE_BUTTON_DOWN_EVENT_MAGIC && flushes >= 1,
           "a zero-delta batch flushes the input that preceded it");
 
     packetQueue.sizeBound = 1;

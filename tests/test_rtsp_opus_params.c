@@ -20,11 +20,6 @@ int main(void) {
     check(parseOpusConfigFromParamString("x2012345", 6, &config) != 0, "a non-digit stream count is refused without asserting");
     check(parseOpusConfigFromParamString("4201234", 8, &config) != 0, "a short mapping is refused");
     check(parseOpusConfigFromParamString("42012345", 9, &config) != 0, "a channel count above the maximum is refused");
-
-    check(rtspOverEnet((int[]){7, 1, 350, 0}, false), "a GFE 7.1.350 host without encryption uses ENet RTSP");
-    check(!rtspOverEnet((int[]){7, 1, 350, 0}, true), "encrypted RTSP never rides on ENet, whatever the version says");
-    check(!rtspOverEnet((int[]){7, 1, 431, 0}, false), "a modern host uses TCP");
-
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

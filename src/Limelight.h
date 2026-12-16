@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,17 @@ extern "C" {
 #define ENCFLG_AUDIO 0x00000001
 #define ENCFLG_VIDEO 0x00000002
 #define ENCFLG_ALL   0xFFFFFFFF
+
+// This is a vprintf-style logging callback that is invoked for any internal
+// log messages. It can be invoked concurrently on multiple threads.
+typedef void(*LiLogMessage)(const char* format, ...);
+
+// This function sets a logging callback to be used for any internal library
+// log messages. If this function isn't called (or a null callback is passed),
+// messages will be printed to stdout.
+//
+// This function must not be called concurrently with other library functions.
+void LiSetLoggingCallback(LiLogMessage logCallback);
 
 // This function returns a string that you SHOULD append to the /launch and /resume
 // query parameter string. This is used to enable certain extended functionality
@@ -263,33 +275,41 @@ typedef struct _DECODE_UNIT {
 
 // Passed in StreamConfiguration.supportedVideoFormats to specify supported codecs
 // and to DecoderRendererSetup() to specify selected codec.
-#define VIDEO_FORMAT_H264            0x0001 // H.264 High Profile
-#define VIDEO_FORMAT_H264_HIGH8_444  0x0004 // H.264 High 4:4:4 8-bit Profile
-#define VIDEO_FORMAT_H265            0x0100 // HEVC Main Profile
-#define VIDEO_FORMAT_H265_MAIN10     0x0200 // HEVC Main10 Profile
-#define VIDEO_FORMAT_H265_REXT8_444  0x0400 // HEVC RExt 4:4:4 8-bit Profile
-#define VIDEO_FORMAT_H265_REXT10_444 0x0800 // HEVC RExt 4:4:4 10-bit Profile
-#define VIDEO_FORMAT_AV1_MAIN8       0x1000 // AV1 Main 8-bit profile
-#define VIDEO_FORMAT_AV1_MAIN10      0x2000 // AV1 Main 10-bit profile
-#define VIDEO_FORMAT_AV1_HIGH8_444   0x4000 // AV1 High 4:4:4 8-bit profile
-#define VIDEO_FORMAT_AV1_HIGH10_444  0x8000 // AV1 High 4:4:4 10-bit profile
+#define VIDEO_FORMAT_H264            0x00000001 // H.264 High Profile
+#define VIDEO_FORMAT_H264_HIGH8_444  0x00000004 // H.264 High 4:4:4 8-bit Profile
+#define VIDEO_FORMAT_H265            0x00000100 // HEVC Main Profile
+#define VIDEO_FORMAT_H265_MAIN10     0x00000200 // HEVC Main10 Profile
+#define VIDEO_FORMAT_H265_REXT8_444  0x00000400 // HEVC RExt 4:4:4 8-bit Profile
+#define VIDEO_FORMAT_H265_REXT10_444 0x00000800 // HEVC RExt 4:4:4 10-bit Profile
+#define VIDEO_FORMAT_AV1_MAIN8       0x00001000 // AV1 Main 8-bit profile
+#define VIDEO_FORMAT_AV1_MAIN10      0x00002000 // AV1 Main 10-bit profile
+#define VIDEO_FORMAT_AV1_HIGH8_444   0x00004000 // AV1 High 4:4:4 8-bit profile
+#define VIDEO_FORMAT_AV1_HIGH10_444  0x00008000 // AV1 High 4:4:4 10-bit profile
+#define VIDEO_FORMAT_MPEG2           0x00010000 // MPEG-2/H.262 video (Sunshine protocol extension)
+#define VIDEO_FORMAT_H263P           0x00040000 // H.263+ video (Sunshine protocol extension)
 // PyroWave profiles (Moonlight extension; Vibepollo docs/pyrowave-protocol.md). The bitstream
 // carries no bit depth: the client sizes its planes from the profile it negotiated, so the
 // 10-bit profiles are distinct formats like HEVC Main10 / AV1 Main10. A 10-bit profile means
 // "dynamicRangeMode=1": HDR10 (BT.2020 PQ) when the host display is HDR, 10-bit SDR otherwise;
 // the host's HDR mode control message tells the client which (as for HEVC/AV1).
-#define VIDEO_FORMAT_PYROWAVE           0x10000 // PyroWave 8-bit 4:2:0
-#define VIDEO_FORMAT_PYROWAVE_444       0x20000 // PyroWave 8-bit 4:4:4
-#define VIDEO_FORMAT_PYROWAVE_HDR10     0x40000 // PyroWave 10-bit 4:2:0 (HDR10 on an HDR display)
-#define VIDEO_FORMAT_PYROWAVE_HDR10_444 0x80000 // PyroWave 10-bit 4:4:4
+//
+// These are the values upstream reserved for PyroWave (moonlight-common-c 7a4d01a). They are
+// local to the client API and never go on the wire. Until 2026-12 this fork used
+// 0x010000-0x080000, which upstream gave to MPEG-2/H.263+ (b4ee1ce).
+#define VIDEO_FORMAT_PYROWAVE           0x01000000 // PyroWave 8-bit 4:2:0
+#define VIDEO_FORMAT_PYROWAVE_444       0x02000000 // PyroWave 8-bit 4:4:4
+#define VIDEO_FORMAT_PYROWAVE_HDR10     0x04000000 // PyroWave 10-bit 4:2:0 (HDR10 on an HDR display)
+#define VIDEO_FORMAT_PYROWAVE_HDR10_444 0x08000000 // PyroWave 10-bit 4:4:4
 
 // Masks for clients to use to match video codecs without profile-specific details.
-#define VIDEO_FORMAT_MASK_H264     0x000F
-#define VIDEO_FORMAT_MASK_H265     0x0F00
-#define VIDEO_FORMAT_MASK_AV1      0xF000
-#define VIDEO_FORMAT_MASK_PYROWAVE 0xF0000
-#define VIDEO_FORMAT_MASK_10BIT    0xCAA00 // includes the two 10-bit PyroWave profiles
-#define VIDEO_FORMAT_MASK_YUV444   0xACC04 // includes the two 4:4:4 PyroWave profiles
+#define VIDEO_FORMAT_MASK_H264     0x0000000F
+#define VIDEO_FORMAT_MASK_H265     0x00000F00
+#define VIDEO_FORMAT_MASK_AV1      0x0000F000
+#define VIDEO_FORMAT_MASK_MPEG2    0x00010000
+#define VIDEO_FORMAT_MASK_H263P    0x00040000
+#define VIDEO_FORMAT_MASK_PYROWAVE 0x0F000000
+#define VIDEO_FORMAT_MASK_10BIT    0x0C00AA00 // includes the two 10-bit PyroWave profiles
+#define VIDEO_FORMAT_MASK_YUV444   0x0A00CC04 // includes the two 4:4:4 PyroWave profiles
 
 // PyroWave bitstream identity (first 8 hex digits of the pyrowave commit the
 // codec was vendored from). The bitstream has no version field of its own, so
@@ -306,6 +326,13 @@ typedef struct _DECODE_UNIT {
 #define PYROWAVE_FEATURE_RECORD_FRAMING 0x1 // Parses record framing with padding records
 #define PYROWAVE_FEATURE_COMPRESSION         0x8 // Independent LZ4 detail groups; no frame references (retired by Vibepollo, never requested)
 #define PYROWAVE_COMPRESSION_VERSION         1
+
+// x-nv-vqos[0].bitStreamFormat values for PyroWave. Every PyroWave host released so far
+// (Vibepollo, Aurora/Solarflare) reads 3, the value MPEG-2 has upstream; 100 is the value
+// upstream reserved. The library sends 100 only to a host that advertises the reserved
+// SCM_PYROWAVE* bits, see selectPyroWaveFormat().
+#define PYROWAVE_BITSTREAM_FORMAT        100
+#define PYROWAVE_BITSTREAM_FORMAT_LEGACY 3
 
 // If set in the renderer capabilities field, this flag will cause audio/video data to
 // be submitted directly from the receive thread. This should only be specified if the
@@ -501,22 +528,18 @@ typedef void(*ConnListenerConnectionTerminated)(int errorCode);
 
 // This error is passed to ConnListenerConnectionTerminated() if the stream ends
 // very soon after starting due to a graceful termination from the host. Usually
-// this seems to happen if DRM protected content is on-screen (pre-GFE 3.22), or
-// another issue that prevents the encoder from being able to capture video successfully.
+// this happens if an issue prevents the encoder from being able to capture video
+// successfully.
 #define ML_ERROR_UNEXPECTED_EARLY_TERMINATION -102
 
 // This error is passed to ConnListenerConnectionTerminated() if the stream ends
-// due to a protected content error from the host. This value is supported on GFE 3.22+.
+// due to a protected content error from the host.
 #define ML_ERROR_PROTECTED_CONTENT -103
 
 // This error is passed to ConnListenerConnectionTerminated() if the stream ends
 // due a frame conversion error. This is most commonly due to an incompatible
-// desktop resolution and streaming resolution with HDR enabled. This value is
-// supported on GFE 3.22+.
+// desktop resolution and streaming resolution with HDR enabled.
 #define ML_ERROR_FRAME_CONVERSION -104
-
-// This callback is invoked to log debug message
-typedef void(*ConnListenerLogMessage)(const char* format, ...);
 
 // This callback is invoked to rumble a gamepad. The rumble effect values
 // set in this callback are expected to persist until a future call sets a
@@ -593,13 +616,22 @@ typedef void (*ConnListenerControllerSpeakerPcm)(
     uint64_t samplePosition, uint16_t flags, const uint8_t *pcm,
     uint16_t frames);
 
+// Vibepollo/Artemide extension: DualSense extended output controls (player LEDs, LED brightness,
+// mute button LED, speaker volume, headphone volume) forwarded from the virtual DualSense HID
+// output report. Registered via LiSetDualSenseOutputCallback() before LiStartConnection*();
+// registering a non-NULL callback advertises ML_FF_DUALSENSE_CONTROLS (0x10) in SDP.
+typedef void(*ConnListenerDualSenseOutput)(uint16_t controllerNumber, uint16_t validMask,
+    uint8_t playerLeds, uint8_t ledBrightness, uint8_t micLed,
+    uint8_t speakerVolume, uint8_t headphoneVolume);
+
+void LiSetDualSenseOutputCallback(ConnListenerDualSenseOutput callback);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
     ConnListenerStageFailed stageFailed;
     ConnListenerConnectionStarted connectionStarted;
     ConnListenerConnectionTerminated connectionTerminated;
-    ConnListenerLogMessage logMessage;
     ConnListenerRumble rumble;
     ConnListenerConnectionStatusUpdate connectionStatusUpdate;
     ConnListenerSetHdrMode setHdrMode;
@@ -626,16 +658,30 @@ void LiInitializeConnectionCallbacks(PCONNECTION_LISTENER_CALLBACKS clCallbacks)
 #define SCM_HEVC_REXT10_444 0x00100000 // Sunshine extension
 #define SCM_AV1_HIGH8_444   0x00200000 // Sunshine extension
 #define SCM_AV1_HIGH10_444  0x00400000 // Sunshine extension
-#define SCM_PYROWAVE           0x00800000 // PyroWave extension: 8-bit 4:2:0
-#define SCM_PYROWAVE_444       0x01000000 // PyroWave extension: 8-bit 4:4:4
-#define SCM_PYROWAVE_HDR10     0x02000000 // PyroWave extension: 10-bit 4:2:0 (HDR10 on an HDR display)
-#define SCM_PYROWAVE_HDR10_444 0x04000000 // PyroWave extension: 10-bit 4:4:4
+#define SCM_MPEG2           0x00800000 // Sunshine protocol extension
+#define SCM_H263P           0x02000000 // Sunshine protocol extension
+// PyroWave capability bits reserved upstream (bits 27-30; bit 31 stays unused because
+// clients parse ServerCodecModeSupport into a signed int).
+#define SCM_PYROWAVE           0x08000000 // PyroWave extension: 8-bit 4:2:0
+#define SCM_PYROWAVE_444       0x10000000 // PyroWave extension: 8-bit 4:4:4
+#define SCM_PYROWAVE_HDR10     0x20000000 // PyroWave extension: 10-bit 4:2:0 (HDR10 on an HDR display)
+#define SCM_PYROWAVE_HDR10_444 0x40000000 // PyroWave extension: 10-bit 4:4:4
+// The bits every PyroWave host released so far advertises. Two of them are SCM_MPEG2 and
+// SCM_H263P upstream, so they mean PyroWave only for a host whose RTSP DESCRIBE offers the
+// PYROWAVE media type with a matching bitstream revision (an MPEG-2 host never sends that).
+#define SCM_PYROWAVE_LEGACY           0x00800000
+#define SCM_PYROWAVE_444_LEGACY       0x01000000
+#define SCM_PYROWAVE_HDR10_LEGACY     0x02000000
+#define SCM_PYROWAVE_HDR10_444_LEGACY 0x04000000
 
 // SCM masks to identify various codec capabilities
 #define SCM_MASK_H264   (SCM_H264 | SCM_H264_HIGH8_444)
 #define SCM_MASK_HEVC   (SCM_HEVC | SCM_HEVC_MAIN10 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444)
 #define SCM_MASK_AV1    (SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444)
+#define SCM_MASK_MPEG2  SCM_MPEG2
+#define SCM_MASK_H263P  SCM_H263P
 #define SCM_MASK_PYROWAVE (SCM_PYROWAVE | SCM_PYROWAVE_444 | SCM_PYROWAVE_HDR10 | SCM_PYROWAVE_HDR10_444)
+#define SCM_MASK_PYROWAVE_LEGACY (SCM_PYROWAVE_LEGACY | SCM_PYROWAVE_444_LEGACY | SCM_PYROWAVE_HDR10_LEGACY | SCM_PYROWAVE_HDR10_444_LEGACY)
 #define SCM_MASK_10BIT  (SCM_HEVC_MAIN10 | SCM_HEVC_REXT10_444 | SCM_AV1_MAIN10 | SCM_AV1_HIGH10_444 | SCM_PYROWAVE_HDR10 | SCM_PYROWAVE_HDR10_444)
 #define SCM_MASK_YUV444 (SCM_H264_HIGH8_444 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444 | SCM_PYROWAVE_444 | SCM_PYROWAVE_HDR10_444)
 
@@ -689,8 +735,7 @@ void LiInterruptConnection(void);
 const char* LiGetStageName(int stage);
 
 // This function returns an estimate of the current RTT to the host PC obtained via ENet
-// protocol statistics. This function will fail if the current GFE version does not use
-// ENet for the control stream (very old versions), or if the ENet peer is not connected.
+// protocol statistics. This function will fail if the ENet peer is not connected.
 // This function may only be called between LiStartConnection() and LiStopConnection().
 bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
 
@@ -705,8 +750,6 @@ int LiSendEmptyPayload(void);
 int LiSendMouseMoveEvent(short deltaX, short deltaY);
 
 // This function queues a mouse position update event to be sent to the remote server.
-// This functionality is only reliably supported on GFE 3.20 or later. Earlier versions
-// may not position the mouse correctly.
 //
 // Absolute mouse motion doesn't work in many games, so this mode should not be the default
 // for mice when streaming. It may be desirable as the default touchscreen behavior when
@@ -904,8 +947,7 @@ int LiSendControllerEvent(int buttonFlags, unsigned char leftTrigger, unsigned c
 
 // This function queues a controller event to be sent to the remote server. The controllerNumber
 // parameter is a zero-based index of which controller this event corresponds to. The largest legal
-// controller number is 3 for GFE hosts and 15 for Sunshine hosts. On generation 3 servers (GFE 2.1.x),
-// these will be sent as controller 0 regardless of the controllerNumber parameter.
+// controller number is 3 for GFE hosts and 15 for Sunshine hosts.
 //
 // The activeGamepadMask parameter is a bitfield with bits set for each controller present.
 // On GFE, activeGamepadMask is limited to a maximum of 4 bits (0xF).
@@ -963,6 +1005,20 @@ int LiSendControllerSpeakerArrivalEvent(uint8_t controllerNumber, uint16_t activ
 
 int LiSendControllerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepadMask, uint8_t type,
                                  uint32_t supportedButtonFlags, uint16_t capabilities);
+
+// Reports DualSense 3.5 mm audio jack / headset mic / mute state to a Sunshine-derived host.
+// Bitmask values are defined in ControllerDualSense.h (ML_DS_AUDIO_*).
+int LiSendDualSenseAudioStatusEvent(uint8_t controllerNumber, uint8_t flags);
+
+// Enables or disables advertising ML_FF_CONTROLLER_MIC_AUDIO in the RTSP SDP handshake
+// and allowing LiSendControllerMicAudio() packets. Must be called before LiStartConnection*().
+void LiSetControllerMicEnabled(bool enabled);
+
+// Sends an Opus-encoded 48 kHz mono controller microphone audio frame to a Sunshine-derived host.
+// Sent unsequenced over the encrypted control stream. Returns 0 on success, LI_ERR_UNSUPPORTED
+// if disabled or non-Sunshine host, -2 if not connected, or -1 on invalid arguments / send error.
+int LiSendControllerMicAudio(uint8_t controllerNumber, uint32_t sequence, uint16_t sampleCount,
+                             const uint8_t* opusData, uint16_t opusLength);
 
 // This function is similar to LiSendTouchEvent(), but the touch events are associated with a
 // touchpad device present on a game controller instead of a touchscreen.
@@ -1142,6 +1198,7 @@ typedef struct _RTP_AUDIO_STATS {
     uint32_t packetCountOOS;           // out-of-sequence packets
     uint32_t packetCountInvalid;       // corrupted packets, etc
     uint32_t packetCountFecInvalid;    // invalid FEC packet
+    uint32_t byteCountReceived;        // total bytes received (audio and FEC, with RTP headers); wraps around
 } RTP_AUDIO_STATS, *PRTP_AUDIO_STATS;
 
 void LiGetRTPAudioStats(PRTP_AUDIO_STATS stats);
@@ -1157,6 +1214,7 @@ typedef struct _RTP_VIDEO_STATS {
     uint32_t packetCountOOS;           // out-of-sequence packets
     uint32_t packetCountInvalid;       // corrupted packets, etc
     uint32_t packetCountFecInvalid;    // invalid FEC packet
+    uint32_t byteCountReceived;        // total bytes received (video and FEC, with RTP headers); wraps around
 } RTP_VIDEO_STATS, *PRTP_VIDEO_STATS;
 
 void LiGetRTPVideoStats(PRTP_VIDEO_STATS stats);
@@ -1280,6 +1338,134 @@ void LiRequestIdrFrame(void);
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
 uint32_t LiGetHostFeatureFlags(void);
+
+// This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
+char* LiGeneratePairingPin(void);
+void LiFreePairingPin(char* pin);
+
+typedef struct _CLIENT_KEYPAIR {
+    const char* clientCertPem;
+    const char* clientKeyPem;
+} CLIENT_KEYPAIR, *PCLIENT_KEYPAIR;
+
+typedef struct _CLIENT_KEYPAIR_CONFIG {
+    // Optional; defaults to "RSA". Supported values include "RSA", "EC"/"ECDSA"
+    // (OpenSSL 1.1+), or any OpenSSL 3.0+ EVP_PKEY_Q_keygen algorithm name
+    // (e.g., "ED25519", "ML-DSA-65" on OpenSSL 3.5+).
+    //
+    // When compiled with OpenSSL 4.0 and later, ML-DSA private keys default to
+    // the more compatible "seed" form. OpenSSL 3.x will write keys in "both"
+    // form which some cryptography libraries will reject.
+    const char* algorithm;
+
+    // Optional; key size in bits for "RSA" (defaults to "4096"), or curve name
+    // for "EC"/"ECDSA" (defaults to "P-384"). Must be NULL for algorithms that
+    // do not accept a parameter.
+    const char* parameter;
+
+    // Optional; Subject/Issuer Common Name (UTF-8, max 64 characters per RFC 5280).
+    // Defaults to "NVIDIA GameStream Client" if NULL or empty.
+    const char* commonName;
+
+    // Optional; certificate validity period in days from the current time. Defaults to
+    // 7300 (20 years) if 0. notBefore is backdated by 2 days to tolerate timezone/RTC skew,
+    // so total certificate span is validityDays + 2 days.
+    uint32_t validityDays;
+} CLIENT_KEYPAIR_CONFIG, *PCLIENT_KEYPAIR_CONFIG;
+
+// This function generates an RFC 5280-compliant self-signed X.509v3 client
+// certificate and private key PEM pair. Pass NULL (or a zero-initialized config)
+// to use all defaults (RSA-4096, CN="NVIDIA GameStream Client", 20-year validity).
+//
+// GeForce Experience only supports pairing with RSA-2048 client certificates,
+// so the default must be overridden using an explicit CLIENT_KEYPAIR_CONFIG
+// specifying RSA-2048 to support pairing with those legacy hosts.
+//
+// Returns NULL if any specified config option is invalid or unsupported.
+// The returned keypair must be freed by calling LiFreeClientKeyPair().
+PCLIENT_KEYPAIR LiGenerateClientKeyPair(const CLIENT_KEYPAIR_CONFIG* config);
+void LiFreeClientKeyPair(PCLIENT_KEYPAIR keyPair);
+
+typedef struct _PAIRING_CONTEXT PAIRING_CONTEXT, *PPAIRING_CONTEXT;
+
+typedef struct _PAIRING_CONFIG {
+    const char* pin;
+    const char* clientCertPem;
+    const char* clientKeyPem;
+
+    const char* uniqueId;         // Optional; must be alphanumeric if provided
+    // Optional; falls back to the default device name if omitted or not URL-safe ASCII
+    const char* clientDeviceName;
+
+    // Optional; if provided, skips the initial /serverinfo request.
+    // Skipping /serverinfo also skips GFE MJOLNIR detection, so callers providing
+    // appVersion must pass the appropriate uniqueId for GFE vs Sunshine.
+    const char* appVersion;
+} PAIRING_CONFIG, *PPAIRING_CONFIG;
+
+PPAIRING_CONTEXT LiAllocatePairingContext(const PAIRING_CONFIG* config);
+void LiFreePairingContext(PPAIRING_CONTEXT ctx);
+
+typedef struct _HTTP_REQUEST_DATA {
+    // Relative request path including leading '/' (e.g., "/serverinfo", "/pair", "/unpair")
+    const char* path;
+
+    // URL-encoded query string without leading '?' (may be NULL if empty)
+    const char* query;
+
+    // If true, send over HTTPS to the host's HTTPS port using mTLS and the
+    // pinned certificate from unverifiedCertPem. If false, send over HTTP to
+    // the host's HTTP port.
+    bool useHttps;
+
+    // When populated on an HTTPS request (useHttps == true), the client
+    // should temporarily pin this cert for TLS verification of the request.
+    // It should NOT permanently trust this cert until pairing completes
+    // with LI_PS_OK.
+    //
+    // For all HTTPS requests, the client must also present its own
+    // client certificate and private key (mTLS).
+    const char* unverifiedCertPem;
+
+    // Request timeout in milliseconds (0 indicates no timeout, e.g.
+    // while waiting for user PIN entry on the host).
+    uint32_t timeoutMs;
+
+    // HTTP POST if postBody is populated, otherwise HTTP GET
+    const char* contentType;
+    const uint8_t* postBody;
+    size_t postBodyLength;
+} HTTP_REQUEST_DATA, *PHTTP_REQUEST_DATA;
+
+// Negative status values are terminal
+#define LI_PS_OK                   0
+#define LI_PS_SEND_REQ             1
+#define LI_PS_FAILED              -1
+#define LI_PS_INCORRECT_PIN       -2
+#define LI_PS_CRYPTO_ERROR        -3
+#define LI_PS_INVALID_RESP        -4
+#define LI_PS_MISSING_RESP        -5
+#define LI_PS_ALREADY_IN_PROGRESS -6
+#define LI_PS_SERVER_ERROR        -7
+
+// This function runs the pairing state machine.
+//
+// It should be invoked until it returns LI_PS_OK or a negative error status.
+//
+// When LI_PS_SEND_REQ is returned, nextRequest is populated with an HTTP
+// request that must be sent to the host. When nextRequest is no longer
+// needed, it must be freed with LiFreeHttpRequestData(). The body of the
+// previous response (if any) should be passed as prevBody/prevBodyLength.
+//
+// If a request fails due to a transport/network error or mid-session
+// cancellation, callers should pass NULL, 0 as prevBody, prevBodyLength
+// (which emits an /unpair cleanup request if pairing has already started on
+// the host, or returns LI_PS_MISSING_RESP directly). Transport errors on
+// /unpair cleanup requests can be ignored by calling LiNextPairingStep() with
+// NULL, 0 to obtain the terminal status.
+int LiNextPairingStep(PPAIRING_CONTEXT ctx, PHTTP_REQUEST_DATA* nextRequest, const uint8_t* prevBody, size_t prevBodyLength);
+
+void LiFreeHttpRequestData(PHTTP_REQUEST_DATA data);
 
 #ifdef __cplusplus
 }

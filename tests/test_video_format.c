@@ -81,6 +81,32 @@ int main(void) {
     }
     printf("PyroWave negotiation: 256 capability combinations, %d failures\n", failures);
     {
+        // Hosts released before upstream reserved the SCM_PYROWAVE* bits advertise the legacy
+        // ones: same profiles, and the caller is told to send the legacy bitStreamFormat. The
+        // reserved bits win when a host sets both.
+        const int legacy[] = {SCM_PYROWAVE_LEGACY, SCM_PYROWAVE_444_LEGACY,
+            SCM_PYROWAVE_HDR10_LEGACY, SCM_PYROWAVE_HDR10_444_LEGACY};
+        int legacyFailures = 0, wire = -1;
+        for (int client = 0; client < 16; ++client) {
+            for (int server = 0; server < 16; ++server) {
+                int offered = VIDEO_FORMAT_H264, oldBits = SCM_AV1_MAIN8, newBits = SCM_AV1_MAIN8;
+                for (int i = 0; i < 4; ++i) {
+                    if (client & (1 << i)) offered |= formats[i];
+                    if (server & (1 << i)) { oldBits |= legacy[i]; newBits |= modes[i]; }
+                }
+                if (selectPyroWaveFormat(offered, oldBits) != selectPyroWaveFormat(offered, newBits)) legacyFailures++;
+                if (pyroWaveServerModes(oldBits, &wire) != (newBits & SCM_MASK_PYROWAVE) || wire != (server != 0)) legacyFailures++;
+                if (pyroWaveServerModes(newBits, &wire) != (newBits & SCM_MASK_PYROWAVE) || wire != 0) legacyFailures++;
+            }
+        }
+        if (pyroWaveServerModes(SCM_PYROWAVE | SCM_MASK_PYROWAVE_LEGACY, &wire) != SCM_PYROWAVE || wire != 0) legacyFailures++;
+        if (SCM_PYROWAVE_LEGACY != SCM_MPEG2 || SCM_PYROWAVE_HDR10_LEGACY != SCM_H263P) legacyFailures++;
+        if ((SCM_MASK_PYROWAVE & (SCM_MASK_PYROWAVE_LEGACY | 0x80000000u)) != 0) legacyFailures++;
+        if ((VIDEO_FORMAT_MASK_PYROWAVE & (VIDEO_FORMAT_MPEG2 | VIDEO_FORMAT_H263P | 0xFFFF)) != 0) legacyFailures++;
+        printf("PyroWave legacy capability bits: 256 combinations + 4 invariants, %d failures\n", legacyFailures);
+        failures += legacyFailures;
+    }
+    {
         // The fallback bitrate replaces the PyroWave budget whenever PyroWave was requested and
         // not negotiated: the server never advertised it (C42-01) as much as an incompatible SDP.
         int fallbackFailures = 0;

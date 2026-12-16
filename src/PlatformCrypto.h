@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // Retain backwards compatibility with older USE_MBEDTLS
@@ -67,4 +68,45 @@ bool PltDecryptMessage(PPLT_CRYPTO_CONTEXT ctx, int algorithm, int flags,
                        unsigned char* inputData, int inputDataLength,
                        unsigned char* outputData, int* outputDataLength);
 
-void PltGenerateRandomData(unsigned char* data, int length);
+bool PltGenerateRandomData(unsigned char* data, int length);
+void PltSecureZero(void* ptr, size_t len);
+
+#define HASH_ALGORITHM_SHA256 2
+
+typedef struct _PLT_CERT PLT_CERT, *PPLT_CERT;
+typedef struct _PLT_PRIVATE_KEY PLT_PRIVATE_KEY, *PPLT_PRIVATE_KEY;
+
+bool PltHashData(int algorithm, const unsigned char* inputData, size_t inputDataLength,
+                 unsigned char* outputHash, size_t* outputHashLength);
+
+bool PltEncryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength);
+
+bool PltDecryptAesEcb(const unsigned char* key, int keyLength,
+                      const unsigned char* inputData, size_t inputDataLength,
+                      unsigned char* outputData, size_t* outputDataLength);
+
+PPLT_CERT PltParsePemCertificate(const char* certPem, size_t certPemLength);
+void PltFreeCertificate(PPLT_CERT cert);
+bool PltGetCertSignature(PPLT_CERT cert, unsigned char** signature, size_t* signatureLength);
+
+PPLT_PRIVATE_KEY PltParsePemPrivateKey(const char* keyPem, size_t keyPemLength);
+void PltFreePrivateKey(PPLT_PRIVATE_KEY key);
+
+PPLT_PRIVATE_KEY PltGenerateRsaPrivateKey(int bits);
+PPLT_PRIVATE_KEY PltGenerateEcPrivateKey(const char* curve);
+PPLT_PRIVATE_KEY PltGenerateCustomPrivateKey(const char* algorithm);
+bool PltGenerateSelfSignedCertAndKeyPem(PPLT_PRIVATE_KEY key,
+                                        const char* commonName,
+                                        uint32_t validityDays,
+                                        char** certPem,
+                                        char** keyPem);
+
+bool PltSignData(PPLT_PRIVATE_KEY key,
+                 const unsigned char* data, size_t dataLength,
+                 unsigned char** signature, size_t* signatureLength);
+
+bool PltVerifySignature(PPLT_CERT cert,
+                        const unsigned char* data, size_t dataLength,
+                        const unsigned char* signature, size_t signatureLength);

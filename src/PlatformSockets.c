@@ -63,12 +63,6 @@ void addrToUrlSafeString(struct sockaddr_storage* addr, char* string, size_t str
     }
 }
 
-void shutdownTcpSocket(SOCKET s) {
-    // Calling shutdown() prior to close wakes up callers
-    // blocked in connect(), recv(), and friends.
-    shutdown(s, SHUT_RDWR);
-}
-
 int setNonFatalRecvTimeoutMs(SOCKET s, int timeoutMs) {
 #if defined(LC_WINDOWS) && !defined(NXDK)
     // Windows says that SO_RCVTIMEO puts the socket into an indeterminate state
@@ -234,6 +228,12 @@ int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect,
 #endif
 
     return err;
+}
+
+void shutdownTcpSocket(SOCKET s) {
+    // Calling shutdown() prior to close wakes up callers
+    // blocked in connect(), recv(), and friends.
+    shutdown(s, SHUT_RDWR);
 }
 
 int recvUdpSocketWithTimeout(SOCKET s, char* buffer, int size, int timeoutMs) {
@@ -692,12 +692,13 @@ int sendMtuSafe(SOCKET s, char* buffer, int size) {
     while (bytesSent < size) {
         int bytesToSend = size - bytesSent > TCPv4_MSS ?
                           TCPv4_MSS : size - bytesSent;
+        SOCK_RET ret = send(s, &buffer[bytesSent], bytesToSend, 0);
 
-        if (send(s, &buffer[bytesSent], bytesToSend, 0) < 0) {
+        if (ret <= 0) {
             return -1;
         }
 
-        bytesSent += bytesToSend;
+        bytesSent += (int)ret;
     }
 
     return bytesSent;

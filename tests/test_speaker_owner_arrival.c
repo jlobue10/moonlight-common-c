@@ -28,9 +28,9 @@ static void* inputTestMalloc(size_t bytes) {
 static int inputTestOffer(PLINKED_BLOCKING_QUEUE queue, void* data, PLINKED_BLOCKING_QUEUE_ENTRY entry) {
     if (observeUnadmittedAlias && queue == &packetQueue) {
         PPACKET_HOLDER holder = data;
-        if (LE32(holder->packet.header.magic) == MULTI_CONTROLLER_MAGIC_GEN5)
+        if (LE32(holder->packet.header.magic) == MULTI_CONTROLLER_MAGIC)
             sawUnadmittedAlias |= currentQueuedControllerPacket[3] == holder;
-        if (LE32(holder->packet.header.magic) == MULTI_CONTROLLER_MAGIC_GEN5 &&
+        if (LE32(holder->packet.header.magic) == MULTI_CONTROLLER_MAGIC &&
             atomic_exchange(&pauseControllerOffer, 0)) {
             PltSetEvent(&offerPaused);
             PltWaitForEvent(&releaseOffer);
@@ -153,7 +153,7 @@ static void terminated(int error) { termination = error; }
 static int startCase(void) {
     AppVersionQuad[0] = 7; AppVersionQuad[1] = 1; AppVersionQuad[2] = 431; AppVersionQuad[3] = -1;
     CHECK(initializeInputStream() == 0);
-    initialized = true; encryptedControlStream = true;
+    initialized = true;
     ControllerSpeakerPcmCallback = speaker;
     ListenerCallbacks.connectionTerminated = terminated;
     sentCount = failSend = termination = contenderResult = competeAfterArrival = 0;
@@ -198,7 +198,7 @@ int main(void) {
         CHECK(sendQueued() == 0);
         if (occupied < 150) CHECK(checkPrefix(UINT64_MAX) == 0);
         CHECK(sentCount == (occupied <= 148 ? 3 : occupied == 149 ? 2 : 0));
-        if (occupied <= 148) CHECK(magic(2) == MULTI_CONTROLLER_MAGIC_GEN5);
+        if (occupied <= 148) CHECK(magic(2) == MULTI_CONTROLLER_MAGIC);
         CHECK(currentQueuedControllerPacket[3] == NULL);
         endCase();
     }
@@ -214,7 +214,7 @@ int main(void) {
     CHECK(contenderResult == LBQ_SUCCESS && LbqGetItemCount(&packetQueue) == 150);
     for (int i = 0; i < 147; ++i) free(take());
     CHECK(sendQueued() == 0 && sentCount == 4 && checkPrefix(9191) == 0);
-    CHECK(magic(3) == MULTI_CONTROLLER_MAGIC_GEN5);
+    CHECK(magic(3) == MULTI_CONTROLLER_MAGIC);
     endCase();
     // No optional binding allocation exists. Arrival and MC failures retain
     // baseline behavior, and a rejected arrival never emits a binding.

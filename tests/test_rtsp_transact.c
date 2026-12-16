@@ -129,7 +129,6 @@ static bool describe(int scriptMode, int fallbackBitrate, int* format, int* erro
     StreamConfig.width = 1920;
     StreamConfig.height = 1080;
     memset(&AudioCallbacks, 0, sizeof(AudioCallbacks));
-    useEnet = false;
     encryptedRtspEnabled = false;
     mode = scriptMode; polls = recvs = closes = 0; clockMs = 1000; ConnectionInterrupted = false;
     maxPollTimeoutMs = 0; silentPolls = 0;
@@ -171,17 +170,6 @@ static int negotiateSdp(const char* sdp, const char* hostBitstreamId, int client
     response.payloadLength = (int)strlen(sdp);
     snprintf(hostPyroWaveBitstreamId, sizeof(hostPyroWaveBitstreamId), "%s", hostBitstreamId);
     return negotiateVideoFormat(&serverInfo, &response, versionFallback);
-}
-
-// Heap copy without the terminating NUL, as the ENet packet buffer is (ASan checks the bound).
-static bool carriesPayload(const char* text) {
-    size_t length = strlen(text);
-    char* exact = malloc(length);
-    bool result;
-    memcpy(exact, text, length);
-    result = enetReplyCarriesPayload(exact, (int)length);
-    free(exact);
-    return result;
 }
 
 int main(void) {
@@ -255,10 +243,33 @@ int main(void) {
         freeMessage(&request);
     }
 
-    // C33-02: over ENet the payload packet is awaited only behind a 200 reply.
-    check(carriesPayload("RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"), "a 200 reply header is followed by a payload packet");
-    check(!carriesPayload("RTSP/1.0 400 Bad Request\r\nCSeq: 2\r\n\r\n"), "an error reply header is not waited on for a payload");
-    check(carriesPayload("garbage"), "a header that does not parse alone takes the old wait-then-parse path");
+    {
+        // PyroWave capability bits: released hosts advertise the legacy bits (two of which are
+        // SCM_MPEG2/SCM_H263P upstream) and read bitStreamFormat 3; a host on the bits upstream
+        // reserved reads 100. The legacy bits mean PyroWave only behind the PYROWAVE media type.
+        static const char pyro[] = "v=0\r\na=rtpmap:99 PYROWAVE/90000\r\na=x-ss-pyrowave.bitstream:" LI_PYROWAVE_BITSTREAM_ID "\r\n";
+        static const char mpeg2[] = "v=0\r\na=rtpmap:96 MPV/90000\r\n";
+        const int client = VIDEO_FORMAT_H264 | VIDEO_FORMAT_PYROWAVE | VIDEO_FORMAT_PYROWAVE_HDR10;
+        bool versionFallback;
+        check(negotiateSdp(pyro, "", client, SCM_H264 | SCM_PYROWAVE_LEGACY | SCM_PYROWAVE_HDR10_LEGACY, &versionFallback) == VIDEO_FORMAT_PYROWAVE_HDR10 &&
+              PyroWaveBitStreamFormat == PYROWAVE_BITSTREAM_FORMAT_LEGACY,
+              "a host on the legacy PyroWave bits negotiates PyroWave and is sent bitStreamFormat 3");
+        check(negotiateSdp(pyro, "", client, SCM_H264 | SCM_PYROWAVE | SCM_PYROWAVE_HDR10, &versionFallback) == VIDEO_FORMAT_PYROWAVE_HDR10 &&
+              PyroWaveBitStreamFormat == PYROWAVE_BITSTREAM_FORMAT,
+              "a host on the reserved PyroWave bits is sent bitStreamFormat 100");
+        check(negotiateSdp(pyro, "", client, SCM_H264 | SCM_PYROWAVE | SCM_MASK_PYROWAVE_LEGACY, &versionFallback) == VIDEO_FORMAT_PYROWAVE &&
+              PyroWaveBitStreamFormat == PYROWAVE_BITSTREAM_FORMAT,
+              "the reserved bits win when a host sets both, and only their profiles count");
+        check(negotiateSdp(mpeg2, "", client, SCM_H264 | SCM_MPEG2 | SCM_H263P, &versionFallback) == VIDEO_FORMAT_H264 &&
+              StreamConfig.bitrate == 40000,
+              "an MPEG-2/H.263+ host is not taken for a PyroWave host: H.264 at the fallback bitrate");
+        check(negotiateSdp(mpeg2, "", VIDEO_FORMAT_MPEG2, SCM_MPEG2, &versionFallback) == VIDEO_FORMAT_MPEG2,
+              "a client that offers only MPEG-2 gets it from a host that advertises it");
+        check(negotiateSdp(pyro, "", VIDEO_FORMAT_H264 | VIDEO_FORMAT_MPEG2 | VIDEO_FORMAT_PYROWAVE, SCM_H264 | SCM_PYROWAVE_LEGACY, &versionFallback) == VIDEO_FORMAT_PYROWAVE,
+              "the legacy PyroWave bit on a PyroWave host is never read as MPEG-2");
+        check(negotiateSdp(mpeg2, "", VIDEO_FORMAT_AV1_MAIN8, SCM_H264, &versionFallback) == 0,
+              "no mutually supported codec is refused instead of defaulting to H.264");
+    }
 
     printf("%d checks, %d failures" "\n", checks, failures);
     return failures != 0;

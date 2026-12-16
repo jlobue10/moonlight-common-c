@@ -86,6 +86,10 @@ typedef struct _LENTRY_INTERNAL {
 #define HEVC_NAL_TYPE_FILLER 38
 #define HEVC_NAL_TYPE_SEI 39
 
+static bool isBitstreamPassthroughFormat(void) {
+    return NegotiatedVideoFormat & (VIDEO_FORMAT_MASK_AV1 | VIDEO_FORMAT_MASK_MPEG2 | VIDEO_FORMAT_MASK_H263P);
+}
+
 // Init
 int initializeVideoDepacketizer(int pktSize) {
     int err = PltCreateMutex(&stateLock);
@@ -115,7 +119,13 @@ int initializeVideoDepacketizer(int pktSize) {
     consecutiveFrameDrops = 0;
     atomic_store_explicit(&idrFrameProcessed, false, memory_order_relaxed);
     pyrowaveCriticalPackets = 0;
+#ifdef LC_FUZZING
+    // Fuzzing can feed arbitrary out-of-order frame numbers, so always require
+    // a full IDR frame on frame loss rather than issuing RFI ranges.
+    strictIdrFrameWait = true;
+#else
     strictIdrFrameWait = !isReferenceFrameInvalidationEnabled();
+#endif
     return 0;
 }
 
@@ -272,8 +282,8 @@ void validateDecodeUnitForPlayback(PDECODE_UNIT decodeUnit) {
             LC_ASSERT_VT(decodeUnit->bufferList->next->next->bufferType == BUFFER_TYPE_PPS);
             LC_ASSERT_VT(decodeUnit->bufferList->next->next->next != NULL);
         }
-        else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_AV1) {
-            // We don't parse the AV1 bitstream
+        else if (isBitstreamPassthroughFormat()) {
+            // We forward AV1, MPEG-2, and H.263+ bitstreams without NAL parsing.
             LC_ASSERT_VT(decodeUnit->bufferList->bufferType == BUFFER_TYPE_PICDATA);
         }
         else if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
@@ -990,7 +1000,7 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
     if (firstPacket && currentPos.length > 0) {
         // Parse the frame type from the header
         LC_ASSERT_VT(currentPos.length >= 4);
-        if (APP_VERSION_AT_LEAST(7, 1, 350) && currentPos.length >= 4) {
+        if (currentPos.length >= 4) {
             switch (currentPos.data[currentPos.offset + 3]) {
             case 1: // Normal P-frame
                 break;
@@ -1019,14 +1029,6 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
                 Limelog("Unrecognized frame type: %d", currentPos.data[currentPos.offset + 3]);
                 LC_ASSERT_VT(false);
                 break;
-            }
-        }
-        else {
-            // Hope for the best with older servers
-            if (waitingForRefInvalFrame) {
-                connectionDetectedFrameLoss(startFrameNumber, frameIndex - 1);
-                waitingForRefInvalFrame = false;
-                waitingForNextSuccessfulFrame = false;
             }
         }
 
@@ -1081,8 +1083,8 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
                 frameHeaderSize = 41;
             }
         }
-        else if (APP_VERSION_AT_LEAST(7, 1, 415)) {
-            // [7.1.415, 7.1.446) uses 2 different header lengths based on the first byte:
+        else {
+            // [7.1.431, 7.1.446) uses 2 different header lengths based on the first byte:
             // 0x01 indicates an 8 byte header
             // 0x81 indicates a 24 byte header
             if (currentPos.data[0] == 0x01) {
@@ -1092,22 +1094,6 @@ static void processRtpPayloadLocked(PNV_VIDEO_PACKET videoPacket, int length,
                 LC_ASSERT_VT(currentPos.data[0] == (char)0x81);
                 frameHeaderSize = 24;
             }
-        }
-        else if (APP_VERSION_AT_LEAST(7, 1, 350)) {
-            // [7.1.350, 7.1.415) should use the 8 byte header again
-            frameHeaderSize = 8;
-        }
-        else if (APP_VERSION_AT_LEAST(7, 1, 320)) {
-            // [7.1.320, 7.1.350) should use the 12 byte frame header
-            frameHeaderSize = 12;
-        }
-        else if (APP_VERSION_AT_LEAST(5, 0, 0)) {
-            // [5.x, 7.1.320) should use the 8 byte header
-            frameHeaderSize = 8;
-        }
-        else {
-            // Other versions don't have a frame header at all
-            frameHeaderSize = 0;
         }
 
         captureStartHostUs = 0;
@@ -1338,7 +1324,7 @@ void notifyFrameLost(unsigned int frameNumber, bool speculative) {
     PltLockMutex(&stateLock);
 
     // We may not invalidate frames that we've already received
-    LC_ASSERT(frameNumber >= startFrameNumber);
+    LC_ASSERT_VT(!isBefore32(frameNumber, startFrameNumber));
 
     // The previous frame may still be open: the queue takes a frame's data count
     // from the host's FEC header and only validates EOF placement on recovered

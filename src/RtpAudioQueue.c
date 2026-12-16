@@ -27,24 +27,6 @@ int RtpaInitializeQueue(PRTP_AUDIO_QUEUE queue) {
     // full FEC block before reporting losses, out of order packets, etc.
     queue->synchronizing = true;
 
-    // Older versions of GFE violate some invariants that our FEC code requires, so we turn it off for
-    // anything older than GFE 3.19 just to be safe. GFE seems to have changed to the "modern" behavior
-    // between GFE 3.18 and 3.19.
-    //
-    // In the case of GFE 3.13, it does send FEC packets but it requires very special handling because:
-    // a) data and FEC shards may vary in size
-    // b) FEC blocks can start on boundaries that are not multiples of RTPA_DATA_SHARDS
-    //
-    // It doesn't seem worth it to sink a bunch of hours into figure out how to properly handle audio FEC
-    // for a 3 year old version of GFE that almost nobody uses. Instead, we'll just disable the FEC queue
-    // entirely and pass all audio data straight to the decoder.
-    //
-    if (!APP_VERSION_AT_LEAST(7, 1, 415)) {
-        Limelog("Audio FEC has been disabled due to an incompatibility with your host's old software.\n");
-        Limelog("Audio quality may suffer on unreliable network connections due to lack of FEC!\n");
-        queue->incompatibleServer = true;
-    }
-
     reed_solomon_init();
 
     // The number of data and parity shards is constant, so we can reuse
@@ -208,7 +190,7 @@ static PRTPA_FEC_BLOCK getFecBlockForRtpPacket(PRTP_AUDIO_QUEUE queue, PRTP_PACK
     validateFecBlockState(queue);
 
     if (packet->packetType == RTP_PAYLOAD_TYPE_AUDIO) {
-        if (length < sizeof(RTP_PACKET)) {
+        if (length <= sizeof(RTP_PACKET)) {
             atomic_fetch_add_explicit(&queue->stats.packetCountInvalid, 1, memory_order_relaxed);
             Limelog("RTP audio data packet too small: %u\n", length);
             LC_ASSERT_VT(false);
@@ -246,7 +228,7 @@ static PRTPA_FEC_BLOCK getFecBlockForRtpPacket(PRTP_AUDIO_QUEUE queue, PRTP_PACK
     else if (packet->packetType == RTP_PAYLOAD_TYPE_FEC) {
         PAUDIO_FEC_HEADER fecHeader = (PAUDIO_FEC_HEADER)(packet + 1);
 
-        if (length < sizeof(RTP_PACKET) + sizeof(AUDIO_FEC_HEADER)) {
+        if (length <= sizeof(RTP_PACKET) + sizeof(AUDIO_FEC_HEADER)) {
             atomic_fetch_add_explicit(&queue->stats.packetCountFecInvalid, 1, memory_order_relaxed);
             Limelog("RTP audio FEC packet too small: %u\n", length);
             LC_ASSERT_VT(false);
@@ -804,4 +786,5 @@ void RtpaGetStats(PRTP_AUDIO_QUEUE queue, PRTP_AUDIO_STATS stats) {
     stats->packetCountOOS = atomic_load_explicit(&queue->stats.packetCountOOS, memory_order_relaxed);
     stats->packetCountInvalid = atomic_load_explicit(&queue->stats.packetCountInvalid, memory_order_relaxed);
     stats->packetCountFecInvalid = atomic_load_explicit(&queue->stats.packetCountFecInvalid, memory_order_relaxed);
+    stats->byteCountReceived = atomic_load_explicit(&queue->stats.byteCountReceived, memory_order_relaxed);
 }

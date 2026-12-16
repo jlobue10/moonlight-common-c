@@ -2,6 +2,8 @@
 #include "CaptureClock.h"
 #include "ControllerHaptics.h"
 #include "ControllerSpeakerPcm.h"
+#include "ControllerDualSense.h"
+#include "ControllerMic.h"
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -108,6 +110,7 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t count;
             uint8_t triples[STEAM_SETTINGS_PAYLOAD_SIZE];
         } steamSettings;
+        ML_DUALSENSE_OUTPUT dualSenseOutput;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -124,9 +127,11 @@ static PLT_THREAD requestIdrFrameThread;
 static PLT_THREAD controlReceiveThread;
 static PLT_THREAD asyncCallbackThread;
 static uint32_t lastGoodFrame;
-static uint32_t lastSeenFrame;
-static bool stopping;
-static bool disconnectPending;
+// Atomic as upstream has them (7cc5281, 6071963): the receive and termination paths read
+// these while another thread writes. Plain accesses below are sequentially consistent.
+static atomic_uint lastSeenFrame;
+static atomic_bool stopping;
+static atomic_bool disconnectPending;
 static bool encryptedControlStream;
 static atomic_bool hdrEnabled;
 static SS_HDR_METADATA hdrMetadata;
@@ -272,6 +277,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_DS_ADAPTIVE_TRIGGERS 15
 #define IDX_STEAM_HAPTIC 16
 #define IDX_STEAM_SETTINGS 17
+#define IDX_DUALSENSE_OUTPUT 18
 // Settings chunks queued for the listener at most; a burst of haptic events never evicts one
 // (a 20-triple write arrives as three chunks, and a dropped chunk is a partial write applied).
 #define STEAM_SETTINGS_QUEUE_LIMIT 16
@@ -298,6 +304,7 @@ static const short packetTypesGen3[] = {
     -1,     // Set Adaptive Triggers (unused)
     -1,     // Steam Controller haptic report (unused)
     -1,     // Steam Controller settings write (unused)
+    -1,     // DualSense extended output (unused)
 };
 static const short packetTypesGen4[] = {
     0x0606, // Request IDR frame
@@ -318,6 +325,7 @@ static const short packetTypesGen4[] = {
     -1,     // Set Adaptive Triggers (unused)
     -1,     // Steam Controller haptic report (unused)
     -1,     // Steam Controller settings write (unused)
+    -1,     // DualSense extended output (unused)
 };
 static const short packetTypesGen5[] = {
     0x0305, // Start A
@@ -338,6 +346,7 @@ static const short packetTypesGen5[] = {
     -1,     // Set Adaptive Triggers (unused)
     -1,     // Steam Controller haptic report (unused)
     -1,     // Steam Controller settings write (unused)
+    -1,     // DualSense extended output (unused)
 };
 static const short packetTypesGen7[] = {
     0x0305, // Start A
@@ -358,6 +367,7 @@ static const short packetTypesGen7[] = {
     -1,     // Set Adaptive Triggers (unused)
     -1,     // Steam Controller haptic report (unused)
     -1,     // Steam Controller settings write (unused)
+    -1,     // DualSense extended output (unused)
 };
 static const short packetTypesGen7Enc[] = {
     0x0302, // Request IDR frame
@@ -378,6 +388,7 @@ static const short packetTypesGen7Enc[] = {
     0x5503, // Set Adaptive Triggers (Sunshine protocol extension)
     0x5504, // Steam Controller haptic report (Vibepollo protocol extension)
     0x5505, // Steam Controller settings write (Vibepollo protocol extension)
+    ML_DUALSENSE_OUTPUT_PACKET_TYPE, // 0x5506: DualSense extended output (Vibepollo protocol extension)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -536,7 +547,10 @@ int initializeControlStream(void) {
     // away), so a burst of UI clicks needs more headroom than rumble/LED callbacks.
     // 16 * (7 raw states/stops + 8 conventional states) + HDR = 241 state keys.
     // Ordinary haptic events have a separate 32-entry limit.
-    err = LbqInitializeLinkedBlockingQueue(&asyncCallbackQueue, 256);
+    // DualSense adds one state key per controller and nonzero output mask.
+    // Budget those keys so they cannot exhaust the existing callback capacity.
+    int dualSenseStateSlots = DualSenseOutputCallback ? 16 * ML_DS_OUT_ALL_MASK : 0;
+    err = LbqInitializeLinkedBlockingQueue(&asyncCallbackQueue, 256 + dualSenseStateSlots);
     if (err != 0) {
         goto FailFecQueue;
     }
@@ -662,7 +676,7 @@ void destroyControlStream(void) {
 }
 
 static void queueFrameInvalidationTuple(uint32_t startFrame, uint32_t endFrame) {
-    LC_ASSERT(startFrame <= endFrame);
+    LC_ASSERT(!isBefore32(endFrame, startFrame));
 
     if (isReferenceFrameInvalidationEnabled()) {
         PQUEUED_REFERENCE_FRAME_CONTROL qfit;
@@ -754,13 +768,14 @@ void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
 }
 
 void connectionSawFrame(uint32_t frameIndex) {
-    LC_ASSERT_VT(!isBefore32(frameIndex, lastSeenFrame));
+    uint32_t prevLastSeenFrame = lastSeenFrame;
+    LC_ASSERT_VT(!isBefore32(frameIndex, prevLastSeenFrame));
 
     uint64_t now = PltGetMillis();
 
     // Suppress connection status warnings for the first sampling period
     // to allow the network and host to settle.
-    if (lastSeenFrame == 0) {
+    if (prevLastSeenFrame == 0) {
         lastSeenFrame = frameIndex;
         firstFrameTimeMs = now;
         return;
@@ -795,7 +810,7 @@ void connectionSawFrame(uint32_t frameIndex) {
         intervalGoodFrameCount = intervalTotalFrameCount = 0;
     }
 
-    intervalTotalFrameCount += frameIndex - lastSeenFrame;
+    intervalTotalFrameCount += frameIndex - prevLastSeenFrame;
     lastSeenFrame = frameIndex;
 }
 
@@ -998,10 +1013,10 @@ static bool decryptJumboControlMessageToV1(uint8_t channelId, PNVCTL_ENCRYPTED_P
     LC_ASSERT(encPacket->encryptedHeaderType == 0x0002);
 
     // Make sure the host isn't lying to us about the packet length
-    size_t expectedEncLength = (size_t)encPacket->length + sizeof(encPacket->encryptedHeaderType) + sizeof(encPacket->length);
-    LC_ASSERT((size_t)encPacketLength == expectedEncLength);
-    if ((size_t)encPacketLength < expectedEncLength) {
-        Limelog("Length exceeds packet boundary (needed %zu, got %d)\n", expectedEncLength, encPacketLength);
+    const uint64_t expectedEncLength = (uint64_t)encPacket->length + sizeof(encPacket->encryptedHeaderType) + sizeof(encPacket->length);
+    LC_ASSERT_VT(encPacketLength >= 0 && (uint64_t)encPacketLength == expectedEncLength);
+    if (encPacketLength < 0 || (uint64_t)encPacketLength < expectedEncLength) {
+        Limelog("Length exceeds packet boundary (needed %llu, got %d)\n", (unsigned long long)expectedEncLength, encPacketLength);
         return false;
     }
 
@@ -1444,6 +1459,17 @@ static void asyncCallbackThreadFunc(void* context) {
                                             queuedCb->data.steamSettings.count,
                                             queuedCb->data.steamSettings.triples);
             break;
+        case IDX_DUALSENSE_OUTPUT:
+            if (DualSenseOutputCallback) {
+                DualSenseOutputCallback(queuedCb->data.dualSenseOutput.controllerNumber,
+                                        queuedCb->data.dualSenseOutput.validMask,
+                                        queuedCb->data.dualSenseOutput.playerLeds,
+                                        queuedCb->data.dualSenseOutput.ledBrightness,
+                                        queuedCb->data.dualSenseOutput.micLed,
+                                        queuedCb->data.dualSenseOutput.speakerVolume,
+                                        queuedCb->data.dualSenseOutput.headphoneVolume);
+            }
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1462,7 +1488,8 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == packetTypes[IDX_HDR_INFO] ||
            packetType == packetTypes[IDX_DS_ADAPTIVE_TRIGGERS] ||
            packetType == packetTypes[IDX_STEAM_HAPTIC] ||
-           packetType == packetTypes[IDX_STEAM_SETTINGS];
+           packetType == packetTypes[IDX_STEAM_SETTINGS] ||
+           packetType == packetTypes[IDX_DUALSENSE_OUTPUT];
 }
 
 // Return a stop key including both report family and actuator mask.
@@ -1506,6 +1533,11 @@ static uint32_t asyncCallbackStateKey(void* value) {
         break;
     case IDX_HDR_INFO: break;
     case IDX_STEAM_SETTINGS: return 0;  // never coalesced (each chunk carries distinct ids); bounded on its own
+    case IDX_DUALSENSE_OUTPUT:
+        controller = cb->data.dualSenseOutput.controllerNumber;
+        subkey = cb->data.dualSenseOutput.validMask & ML_DS_OUT_ALL_MASK;
+        if (subkey == 0) return 0;
+        break;
     default: return 0;
     }
     if (controller >= 16) return 0;
@@ -1674,6 +1706,16 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         }
         queuedCb->typeIndex = IDX_STEAM_SETTINGS;
     }
+    else if (ctlHdr->type == packetTypes[IDX_DUALSENSE_OUTPUT]) {
+        if (DualSenseOutputCallback == NULL ||
+                !MlDualSenseOutputParse((const uint8_t*)(ctlHdr + 1),
+                                        (size_t)(packetLength - (int)sizeof(*ctlHdr)),
+                                        &queuedCb->data.dualSenseOutput)) {
+            free(queuedCb);
+            return;
+        }
+        queuedCb->typeIndex = IDX_DUALSENSE_OUTPUT;
+    }
     else {
         // Unhandled packet type from needsAsyncCallback()
         LC_ASSERT(false);
@@ -1834,7 +1876,7 @@ static void controlReceiveThreadFunc(void* context) {
             int packetLength;
 
             if (event.packet->dataLength < sizeof(*ctlHdr)) {
-                Limelog("Discarding runt control packet: %d < %d\n", event.packet->dataLength, (int)sizeof(*ctlHdr));
+                Limelog("Discarding runt control packet: %zu < %d\n", event.packet->dataLength, (int)sizeof(*ctlHdr));
                 enet_packet_destroy(event.packet);
                 continue;
             }
@@ -1849,7 +1891,7 @@ static void controlReceiveThreadFunc(void* context) {
                     PNVCTL_ENCRYPTED_PACKET_HEADER encHdr;
 
                     if (event.packet->dataLength < sizeof(NVCTL_ENCRYPTED_PACKET_HEADER)) {
-                        Limelog("Discarding runt encrypted control packet: %d < %d\n", event.packet->dataLength, (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER));
+                        Limelog("Discarding runt encrypted control packet: %zu < %d\n", event.packet->dataLength, (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER));
                         enet_packet_destroy(event.packet);
                         continue;
                     }
@@ -1862,7 +1904,7 @@ static void controlReceiveThreadFunc(void* context) {
                     ctlHdr = NULL;
                     packetLength = (int)event.packet->dataLength;
                     if (!decryptControlMessageToV1(event.channelID, encHdr, packetLength, &ctlHdr, &packetLength)) {
-                        Limelog("Failed to decrypt control packet of size %d\n", event.packet->dataLength);
+                        Limelog("Failed to decrypt control packet of size %zu\n", event.packet->dataLength);
                         enet_packet_destroy(event.packet);
                         continue;
                     }
@@ -1874,7 +1916,7 @@ static void controlReceiveThreadFunc(void* context) {
                     PNVCTL_ENCRYPTED_PACKET_HEADER_JUMBO encHdr;
 
                     if (event.packet->dataLength < sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO)) {
-                        Limelog("Discarding runt jumbo encrypted control packet: %d < %d\n", event.packet->dataLength, (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO));
+                        Limelog("Discarding runt jumbo encrypted control packet: %zu < %d\n", event.packet->dataLength, (int)sizeof(NVCTL_ENCRYPTED_PACKET_HEADER_JUMBO));
                         enet_packet_destroy(event.packet);
                         continue;
                     }
@@ -1887,7 +1929,7 @@ static void controlReceiveThreadFunc(void* context) {
                     ctlHdr = NULL;
                     packetLength = (int)event.packet->dataLength;
                     if (!decryptJumboControlMessageToV1(event.channelID, encHdr, packetLength, &ctlHdr, &packetLength)) {
-                        Limelog("Failed to decrypt jumbo control packet of size %d\n", event.packet->dataLength);
+                        Limelog("Failed to decrypt jumbo control packet of size %zu\n", event.packet->dataLength);
                         enet_packet_destroy(event.packet);
                         continue;
                     }
@@ -2150,7 +2192,7 @@ static void requestIdrFrame(void) {
 }
 
 static void requestInvalidateReferenceFrames(uint32_t startFrame, uint32_t endFrame) {
-    LC_ASSERT(startFrame <= endFrame);
+    LC_ASSERT(!isBefore32(endFrame, startFrame));
     LC_ASSERT(isReferenceFrameInvalidationEnabled());
 
     SS_RFI_REQUEST payload = {
@@ -2217,7 +2259,7 @@ static void referenceFrameControlFunc(void* context) {
                 }
                 else {
                     // Aggregate all lost frames into one range
-                    LC_ASSERT(qfit->endFrame >= invalidateEndFrame);
+                    LC_ASSERT(!isBefore32(qfit->endFrame, invalidateEndFrame));
                     invalidateEndFrame = qfit->endFrame;
                 }
             }
@@ -2719,7 +2761,7 @@ bool LiGetHdrState(bool* enabled, PSS_HDR_METADATA metadata) {
 }
 
 bool LiGetHdrMetadata(PSS_HDR_METADATA metadata) {
-    if (!IS_SUNSHINE()) return false;
+    if (metadata == NULL || !IS_SUNSHINE()) return false;
     lockHdrState();
     bool enabled = hdrEnabled;
     if (enabled) *metadata = hdrMetadata;
@@ -2773,4 +2815,32 @@ int LiSendEmptyPayload(void) {
     );
     endServerCommand();
     return result;
+}
+int LiSendControllerMicAudio(uint8_t controllerNumber, uint32_t sequence, uint16_t sampleCount,
+                             const uint8_t* opusData, uint16_t opusLength) {
+    uint8_t packet[ML_CONTROLLER_MIC_MAX_PACKET_SIZE];
+    size_t packetSize;
+
+    if (!IS_SUNSHINE() || !ControllerMicEnabled) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (stopping || !encryptedControlStream || (AppVersionQuad[0] >= 5 && peer == NULL)) {
+        return -2;
+    }
+
+    packetSize = MlMicBuildPacket(packet, sizeof(packet), controllerNumber, sequence,
+                                  sampleCount, opusData, opusLength);
+    if (packetSize == 0) {
+        return -1;
+    }
+
+    return sendMessageAndForget(
+        (short)ML_CONTROLLER_MIC_PACKET_TYPE,
+        (unsigned int)packetSize,
+        packet,
+        (uint8_t)(CTRL_CHANNEL_GAMEPAD_BASE + controllerNumber),
+        ENET_PACKET_FLAG_UNSEQUENCED,
+        false
+    ) ? 0 : -1;
 }
