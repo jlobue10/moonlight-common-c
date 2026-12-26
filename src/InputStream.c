@@ -1640,7 +1640,25 @@ int LiSendControllerTouchEvent2(uint8_t controllerNumber, uint8_t eventType, uin
     floatToNetfloat(y, holder->packet.controllerTouch.y);
     floatToNetfloat(pressure, holder->packet.controllerTouch.pressure);
 
+    // A controller state queued after this touch has to be sent after it. States with
+    // unchanged buttons are merged into the state packet already waiting in the queue,
+    // which is ahead of this touch: the host would then see the newer sticks and triggers
+    // with the older pad position, and the pad update right behind. So this touch ends the
+    // pending batch of its controller and the next state gets a queue entry of its own.
+    // The slot is the controller number on the wire, the same one the state packets in it
+    // carry. The mutex is held through admission, as for a state packet, so that every
+    // state holder published after this point is also queued after this touch.
+    //
+    // Motion events do not need this: they travel on their own ENet channel, so the host
+    // gets no order between them and the controller state, and their packet is filled
+    // with the newest sensor values when it is sent.
+    PltLockMutex(&batchedInputMutex);
     err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err == LBQ_SUCCESS) {
+        currentQueuedControllerPacket[controllerNumber] = NULL;
+    }
+    PltUnlockMutex(&batchedInputMutex);
+
     if (err != LBQ_SUCCESS) {
         LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
         Limelog("Input queue reached maximum size limit\n");
